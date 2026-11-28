@@ -28,6 +28,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/runtime"
@@ -60,6 +61,10 @@ type Config struct {
 	// ukp-runtime pod beside it and follow when ukpd starts (see
 	// runtime_pod.go).
 	NodeName string
+	// RuntimeNamespace and RuntimePodLabel (key=value) select the
+	// ukp-runtime pods; empty keeps the defaults in runtime_pod.go.
+	RuntimeNamespace string
+	RuntimePodLabel  string
 }
 
 // runtimeWait bounds how long a restart waits to learn when ukpd last
@@ -101,6 +106,16 @@ func New(cfg Config) (*Service, error) {
 	proc := newProcessor(pods, out, store, st, cfg.Debug, cfg.FlushInterval)
 	source := newFileSource(cfg.EventsPath, proc, st)
 	runtime := newRuntimeTracker(cfg.NodeName)
+	if cfg.RuntimeNamespace != "" {
+		runtime.namespace = cfg.RuntimeNamespace
+	}
+	if cfg.RuntimePodLabel != "" {
+		key, value, ok := strings.Cut(cfg.RuntimePodLabel, "=")
+		if !ok || key == "" {
+			return nil, fmt.Errorf("runtime pod label %q: want key=value", cfg.RuntimePodLabel)
+		}
+		runtime.labelKey, runtime.labelValue = key, value
+	}
 	proc.runtime = runtime.state
 
 	return &Service{
@@ -236,7 +251,7 @@ func (s *Service) LogBoot(hostname string) {
 	if s.cfg.KubeconfigPath != "" {
 		authMode = "kubeconfig=" + s.cfg.KubeconfigPath
 	}
-	log.Printf("boot node=%s node_name=%s events_path=%s output=%s flush_interval=%s stats_interval=%s auth=%s debug=%t on_state=%q rotate_size_mb=%d rotate_max_age=%s",
-		hostname, s.cfg.NodeName, s.cfg.EventsPath, s.cfg.OutputPath, s.cfg.FlushInterval, s.cfg.StatsInterval, authMode, s.cfg.Debug,
+	log.Printf("boot node=%s node_name=%s runtime_pods=%s/%s=%s events_path=%s output=%s flush_interval=%s stats_interval=%s auth=%s debug=%t on_state=%q rotate_size_mb=%d rotate_max_age=%s",
+		hostname, s.cfg.NodeName, s.runtime.namespace, s.runtime.labelKey, s.runtime.labelValue, s.cfg.EventsPath, s.cfg.OutputPath, s.cfg.FlushInterval, s.cfg.StatsInterval, authMode, s.cfg.Debug,
 		onState, s.cfg.RotateSizeBytes/(1024*1024), s.cfg.RotateMaxAge)
 }

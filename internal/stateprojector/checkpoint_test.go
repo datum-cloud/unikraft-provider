@@ -388,6 +388,28 @@ func TestFlushWaitsWhileRuntimeDown(t *testing.T) {
 	}
 }
 
+// ukpd comes back, but a flush lands before the sweep may run. It must not
+// bill the held outage, and a guest that never returns is dropped later.
+func TestFlushRightAfterRuntimeUpBillsNoOutage(t *testing.T) {
+	rt := &settableRuntime{status: runtimeUp, started: t0.Add(-time.Hour)}
+	p, out := liveProcessor(t, rt)
+	p.handle(running(restartUUID, t0))
+	p.flushDue(t0.Add(5 * time.Minute))
+
+	rt.status = runtimeDown
+	p.flushDue(t0.Add(15 * time.Minute))
+	rt.restartAt(t0.Add(17 * time.Minute))
+	p.flushDue(t0.Add(17*time.Minute + 2*time.Second))
+	p.flushDue(t0.Add(25 * time.Minute))
+
+	if recs := readRecords(t, out); len(recs) != 1 {
+		t.Fatalf("records = %+v, want only 0-5m", recs)
+	}
+	if p.openWindows() != 0 {
+		t.Errorf("the guest that never came back still has a window")
+	}
+}
+
 // A flush can bill past the new ukpd's running report before the restart is
 // known. The restarted window must continue from that record, not bill the
 // same seconds again.
@@ -397,7 +419,7 @@ func TestLateRestartAfterFlushBillsNothingTwice(t *testing.T) {
 	p.handle(running(restartUUID, t0))
 	p.flushDue(t0.Add(5 * time.Minute))
 	p.handle(running(restartUUID, t0.Add(7*time.Minute+20*time.Second))) // restart not known yet
-	p.interval = time.Second                                              // let the next flush come early
+	p.interval = time.Second                                             // let the next flush come early
 	p.flushDue(t0.Add(7*time.Minute + 40*time.Second))
 
 	rt.restartAt(t0.Add(7 * time.Minute))

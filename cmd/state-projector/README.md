@@ -192,12 +192,17 @@ that began before ukpd last started belongs to a guest that died then:
 - otherwise the window is dropped, and the instance is billed again from its
   next `running` event.
 
-While ukpd is not running (no `ukp-runtime` pod on the node, one terminating,
-or its `ukpd` container not running), flushes wait and bill nothing, and
-`window ALERT=runtime_down` logs at each flush. A wrong `NODE_NAME` looks the
-same, so that alert on a healthy node means the projector cannot find its
-pod. With no `NODE_NAME`, or two live `ukp-runtime` pods on the node, the
-projector cannot tell and bills as it would without this check.
+While no `ukpd` container runs on the node (no `ukp-runtime` pod, or its
+`ukpd` restarting or exited), flushes wait and bill nothing, and
+`window ALERT=runtime_down` logs at each flush. They also wait for five
+seconds after ukpd starts, until the sweep below may run. A pod being
+replaced counts as running until its `ukpd` exits, since ukpd and its guests
+live through the grace period. A wrong `NODE_NAME`, or a namespace or label
+that differs from `-runtime-namespace` and `-runtime-pod-label`, looks the
+same as ukpd being down, so that alert on a healthy node means the projector
+cannot find its pod. With no `NODE_NAME`, or `ukpd` running in two
+`ukp-runtime` pods on the node, the projector cannot tell and bills as it
+would without this check.
 
 The time between the window's last record and the guest's death is not
 billed, which is at most one flush interval. The projector settles these
@@ -250,7 +255,9 @@ resumed from (`<events-path>.offset`). A first start with no checkpoint
 resumes from it with no open windows, the way every restart used to behave,
 and a rollback to an earlier version resumes where this one stopped. That
 version does not read the checkpoint, so it bills the instances whose windows
-are open only from their next `running` event.
+are open only from their next `running` event, and never appends records
+still pending in the checkpoint, which there are only if the output could not
+be written at the time.
 
 ### Data contract — input and output
 

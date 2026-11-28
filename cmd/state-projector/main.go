@@ -32,19 +32,23 @@ func main() {
 		rotateSizeMB  = flag.Int64("rotate-size-mb", 64, "rotate the output file once it reaches this size (megabytes)")
 		rotateMaxAge  = flag.Duration("rotate-max-age", 48*time.Hour, "delete a rotated file once it is this old; a disk-safety backstop, not the primary cleanup path (that's Vector's)")
 		nodeName      = flag.String("node-name", os.Getenv("NODE_NAME"), "the node this runs on, to find the ukp-runtime pod beside it; defaults to $NODE_NAME")
+		runtimeNS     = flag.String("runtime-namespace", "unikraft-system", "namespace of the ukp-runtime pods")
+		runtimeLabel  = flag.String("runtime-pod-label", "app=ukp-runtime", "label (key=value) that selects the ukp-runtime pods")
 	)
 	flag.Parse()
 
 	svc, err := stateprojector.New(stateprojector.Config{
-		EventsPath:      *eventsPath,
-		OutputPath:      *outputPath,
-		FlushInterval:   *flushInterval,
-		StatsInterval:   *statsInterval,
-		KubeconfigPath:  *kubeconfig,
-		Debug:           *debug,
-		RotateSizeBytes: *rotateSizeMB * 1024 * 1024,
-		RotateMaxAge:    *rotateMaxAge,
-		NodeName:        *nodeName,
+		EventsPath:       *eventsPath,
+		OutputPath:       *outputPath,
+		FlushInterval:    *flushInterval,
+		StatsInterval:    *statsInterval,
+		KubeconfigPath:   *kubeconfig,
+		Debug:            *debug,
+		RotateSizeBytes:  *rotateSizeMB * 1024 * 1024,
+		RotateMaxAge:     *rotateMaxAge,
+		NodeName:         *nodeName,
+		RuntimeNamespace: *runtimeNS,
+		RuntimePodLabel:  *runtimeLabel,
 	})
 	if err != nil {
 		log.Fatalf("boot fatal=%v", err)

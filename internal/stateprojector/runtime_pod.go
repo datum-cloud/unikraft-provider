@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	// runtimeNamespace and runtimePodLabel select the ukp-runtime
-	// DaemonSet's pods.
+	// runtimeNamespace and runtimePodLabel=runtimePodValue select the
+	// ukp-runtime DaemonSet's pods by default; Config can override them.
 	runtimeNamespace = "unikraft-system"
 	runtimePodLabel  = "app"
-	runtimePodValue = "ukp-runtime"
+	runtimePodValue  = "ukp-runtime"
 	// runtimeContainer is the ukpd container in that pod.
 	runtimeContainer = "ukpd"
 )
@@ -29,7 +29,10 @@ const (
 // runtimeTracker records the ukp-runtime pods scheduled on one node, fed by
 // the cluster-wide Pod informer in watch.go.
 type runtimeTracker struct {
-	nodeName string
+	nodeName   string
+	namespace  string
+	labelKey   string
+	labelValue string
 
 	mu     sync.Mutex
 	synced bool
@@ -37,31 +40,36 @@ type runtimeTracker struct {
 }
 
 type runtimePod struct {
-	terminating bool
 	// ukpdStartedAt is when the ukpd container last started; zero while it
 	// is not running.
 	ukpdStartedAt time.Time
 }
 
 func newRuntimeTracker(nodeName string) *runtimeTracker {
-	return &runtimeTracker{nodeName: nodeName, pods: make(map[types.UID]runtimePod)}
+	return &runtimeTracker{
+		nodeName:   nodeName,
+		namespace:  runtimeNamespace,
+		labelKey:   runtimePodLabel,
+		labelValue: runtimePodValue,
+		pods:       make(map[types.UID]runtimePod),
+	}
 }
 
 func (r *runtimeTracker) matches(pod *corev1.Pod) bool {
 	return pod != nil && r.nodeName != "" && pod.Spec.NodeName == r.nodeName &&
-		pod.Namespace == runtimeNamespace && pod.Labels[runtimePodLabel] == runtimePodValue
+		pod.Namespace == r.namespace && pod.Labels[r.labelKey] == r.labelValue
 }
 
 // runtimeStatus is what the projector knows about ukpd on its node.
 type runtimeStatus int
 
 const (
-	// runtimeUnknown: no node name, the pod watch has not synced, or more
-	// than one live ukp-runtime pod is on the node.
+	// runtimeUnknown: no node name, the pod watch has not synced, or ukpd
+	// runs in more than one ukp-runtime pod on the node.
 	runtimeUnknown runtimeStatus = iota
-	// runtimeDown: ukpd is not running on the node. There is no ukp-runtime
-	// pod, one is terminating, or its ukpd container is not running. Every
-	// guest is dead.
+	// runtimeDown: no ukpd container runs on the node, because there is no
+	// ukp-runtime pod or its ukpd is restarting or has exited. Every guest
+	// is dead.
 	runtimeDown
 	// runtimeUp: ukpd runs, and the start time is known.
 	runtimeUp
@@ -81,7 +89,9 @@ func (r *runtimeTracker) upsert(pod *corev1.Pod) {
 	if !r.matches(pod) {
 		return
 	}
-	rp := runtimePod{terminating: pod.DeletionTimestamp != nil}
+	// A terminating pod counts while its ukpd runs: ukpd and its guests
+	// live through the grace period, parking or stopping guests as it goes.
+	var rp runtimePod
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.Name == runtimeContainer && cs.State.Running != nil {
 			rp.ukpdStartedAt = cs.State.Running.StartedAt.Time
@@ -89,15 +99,15 @@ func (r *runtimeTracker) upsert(pod *corev1.Pod) {
 	}
 	r.mu.Lock()
 	r.pods[pod.UID] = rp
-	live := 0
+	running := 0
 	for _, p := range r.pods {
-		if !p.terminating {
-			live++
+		if !p.ukpdStartedAt.IsZero() {
+			running++
 		}
 	}
 	r.mu.Unlock()
-	if live > 1 {
-		log.Printf("runtime warn=multiple_pods node=%s live_pods=%d (the start of ukpd is unknown until one is left)", r.nodeName, live)
+	if running > 1 {
+		log.Printf("runtime warn=multiple_ukpd node=%s running=%d (the start of ukpd is unknown until one is left)", r.nodeName, running)
 	}
 }
 
@@ -117,30 +127,25 @@ func (r *runtimeTracker) markSynced() {
 }
 
 // state reports whether ukpd on this node runs, and when it last started.
-// A terminating pod counts as down even beside a new one, so a replacement
-// is settled only once the old pod is gone.
 func (r *runtimeTracker) state() (runtimeStatus, time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.nodeName == "" || !r.synced {
 		return runtimeUnknown, time.Time{}
 	}
-	var live []runtimePod
-	terminating := false
+	var running []time.Time
 	for _, rp := range r.pods {
-		if rp.terminating {
-			terminating = true
-			continue
+		if !rp.ukpdStartedAt.IsZero() {
+			running = append(running, rp.ukpdStartedAt)
 		}
-		live = append(live, rp)
 	}
-	switch {
-	case len(live) > 1:
-		return runtimeUnknown, time.Time{}
-	case terminating, len(live) == 0, live[0].ukpdStartedAt.IsZero():
+	switch len(running) {
+	case 0:
 		return runtimeDown, time.Time{}
+	case 1:
+		return runtimeUp, running[0]
 	}
-	return runtimeUp, live[0].ukpdStartedAt
+	return runtimeUnknown, time.Time{}
 }
 
 // ukpdStartedAt returns when ukpd on this node last started, and false

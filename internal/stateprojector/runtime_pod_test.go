@@ -49,24 +49,27 @@ func TestRuntimeTrackerState(t *testing.T) {
 	r.upsert(other)
 	check(r, runtimeUp, started)
 
-	// A replacement: the old pod terminates, is gone, the new ukpd starts.
+	// A replacement. The old pod terminates while its ukpd still runs
+	// through the grace period, then ukpd exits, the pod goes, and the new
+	// pod's ukpd starts.
 	terminating := runtimePodOn("a", "node-1", started)
 	now := metav1.Now()
 	terminating.DeletionTimestamp = &now
 	r.upsert(terminating)
+	check(r, runtimeUp, started)
+	exited := runtimePodOn("a", "node-1", time.Time{})
+	exited.DeletionTimestamp = &now
+	r.upsert(exited)
 	check(r, runtimeDown, time.Time{})
-	r.upsert(runtimePodOn("e", "node-1", started.Add(2*time.Hour)))
-	check(r, runtimeDown, time.Time{}) // the old pod still terminates
-	r.delete(terminating)
-	check(r, runtimeUp, started.Add(2*time.Hour))
-	r.delete(runtimePodOn("e", "node-1", time.Time{}))
+	r.delete(exited)
 	check(r, runtimeDown, time.Time{}) // no pod at all
-	r.upsert(runtimePodOn("f", "node-1", time.Time{}))
+	r.upsert(runtimePodOn("e", "node-1", time.Time{}))
 	check(r, runtimeDown, time.Time{}) // ukpd not running yet
+	r.upsert(runtimePodOn("e", "node-1", started.Add(2*time.Hour)))
+	check(r, runtimeUp, started.Add(2*time.Hour))
 
-	// Two live pods cannot be told apart.
+	// Two running ukpds cannot be told apart.
 	r.upsert(runtimePodOn("f", "node-1", started.Add(3*time.Hour)))
-	r.upsert(runtimePodOn("g", "node-1", started.Add(3*time.Hour)))
 	check(r, runtimeUnknown, time.Time{})
 }
 

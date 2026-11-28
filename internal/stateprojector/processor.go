@@ -238,15 +238,19 @@ func (p *processor) flushDue(now time.Time) {
 	}
 	var flushed, skipped int
 	threshold := flushSkipThreshold(p.interval)
-	if status == runtimeDown && p.windows.len() > 0 {
-		// Every guest died with ukpd. Billing the open windows up to now
-		// would bill the outage; they wait, and the sweep settles them once
-		// ukpd runs again. Loud, because a wrong node name looks the same.
-		log.Printf("window ALERT=runtime_down open_windows=%d (ukpd is not running on this node; flushes wait until it is)", p.windows.len())
+	// Every guest died with ukpd. Billing the open windows up to now would
+	// bill the outage, so they wait until ukpd has run long enough for the
+	// sweep above to settle them.
+	held := status == runtimeDown || (status == runtimeUp && now.Sub(started) < runtimeSettle)
+	if held && p.windows.len() > 0 {
 		skipped = p.windows.len()
+		if status == runtimeDown {
+			// Loud, because a wrong node name looks the same.
+			log.Printf("window ALERT=runtime_down open_windows=%d (ukpd is not running on this node; flushes wait until it is)", p.windows.len())
+		}
 	}
 	for _, w := range p.windows.all() {
-		if status == runtimeDown {
+		if held {
 			break
 		}
 		if now.Sub(w.reportedUntil) < threshold {
