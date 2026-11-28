@@ -167,24 +167,46 @@ in a checkpoint next to the events file (`<events-path>.checkpoint`):
 
 The checkpoint is replaced atomically after every batch of events and every
 flush, always before the records that step produced are appended. If the
-projector dies between the two, the next run appends the same records again
-under the same ids, which the billing gateway drops. On start, the projector
-loads the checkpoint, reads the events it missed, and carries on. A window
-that was open keeps billing from the end of its last record, so the time the
-projector was down is billed exactly once. An instance that stopped meanwhile
-is closed at the time of its stop event.
+projector dies between the two, the next run appends the same records again.
+Before every append the projector reads the end of the output file and skips
+records whose id is already there, and it starts a new line if an earlier
+write was cut off mid-line. So a retried or replayed record is written once,
+without relying on deduplication further down.
 
-Open windows are dropped instead of restored when they can no longer be
-trusted. `window ALERT=restore_discarded reason=…` names why:
+On start, the projector loads the checkpoint, reads the events it missed, and
+carries on. A window that was open keeps billing from the end of its last
+record, so the time the projector was down is billed exactly once. An
+instance that stopped meanwhile is closed at the time of its stop event.
+
+Open windows are kept only while every guest they describe can still be
+running. Each guest is a child of ukpd and dies with it, and ukpd may not
+write a stop event for each one. So before it restores windows, the projector
+waits up to two minutes for the pod watch to report when the `ukpd`
+container in the `ukp-runtime` pod on its node last started. It finds that
+pod by the node name in `NODE_NAME`, which the DaemonSet sets from
+`spec.nodeName`. Windows are dropped instead of restored when they can no
+longer be trusted, and `window ALERT=restore_discarded reason=…` names why:
 
 | reason | what happened |
 |---|---|
+| `runtime_restarted` | ukpd started after the checkpoint was saved, so every guest it described died |
+| `runtime_unknown` | the start time of ukpd was not known within two minutes, or `NODE_NAME` is unset |
 | `node_rebooted` | the kernel boot id changed, so every guest died with the node |
 | `events_file_missing`, `events_file_replaced`, `events_file_truncated` | events that would have closed a window may be gone |
+| `checkpoint_stale` | the offset file is ahead of the checkpoint, so an earlier version ran after it and billed those events; reading resumes at that offset |
 
 Keeping such a window could bill a stopped instance until its next event, so
-the instance is billed again from its next `running` event instead. Pending
-records are always kept, since they describe usage that already happened.
+the instance is billed again from its next `running` event instead. After a
+ukpd restart that loses at most the time between the guest's last record and
+its death, as every pod replacement did before the checkpoint existed. In the
+other cases an instance that keeps running is not billed until its next state
+change. Pending records are always kept, since they describe usage that
+already happened.
+
+The file identity check expects the events file to be rotated by renaming it
+(see "Ingest" above). A copy-and-truncate rotation keeps the inode, and a
+restart after the file has regrown past the saved offset would resume in the
+middle of it.
 
 Only one projector on a node may read the events and write the output. Before
 it loads the checkpoint, the projector takes an exclusive `flock` on
@@ -196,7 +218,9 @@ exits, however it exits.
 The projector also keeps writing the plain offset file earlier versions
 resumed from (`<events-path>.offset`). A first start with no checkpoint
 resumes from it with no open windows, the way every restart used to behave,
-and a rollback to an earlier version resumes where this one stopped.
+and a rollback to an earlier version resumes where this one stopped. That
+version does not read the checkpoint, so it bills the instances whose windows
+are open only from their next `running` event.
 
 ### Data contract — input and output
 
@@ -242,19 +266,21 @@ The Vector side ships separately in `datum-infra`
   an event meant that event was gone.
 - **Projector crash mid-window:** nothing is lost. The checkpoint holds every
   open window, so the next run bills from the end of the last record. A crash
-  between saving the checkpoint and appending its records appends them again
-  under the same ids, which the gateway drops.
+  between saving the checkpoint and appending its records appends the missing
+  ones on the next run, and skips the ones already in the file.
 - **Output not writable:** records stay pending, in memory and in the
   checkpoint, and the next batch of events or flush retries them
-  (`write_errors`, `pending_records`). If the checkpoint itself cannot be
-  saved (`checkpoint ALERT=save_error`), records are held back instead of
-  appended, because a restart from the older checkpoint would bill their span
-  again under a different id.
-- **ukpd stops without a state event:** the projector learns that a guest
-  stopped only from its state event. If ukpd dies without writing one, the
-  guest's window stays open until the next event for that guest, such as the
-  `running` event when ukpd boots it again, and that gap is billed. A node
-  reboot is the exception: the boot id changes and the windows are dropped.
+  (`write_errors`, `pending_records`, and `record ALERT=pending_backlog` past
+  1000 records). If the checkpoint itself cannot be saved
+  (`checkpoint ALERT=save_error`), records are held back instead of appended,
+  because a restart from the older checkpoint would bill their span again
+  under a different id.
+- **ukpd restarts while the projector keeps running:** the projector learns
+  that a guest stopped only from its state event. If ukpd dies without
+  writing one, the guest's window stays open until the next event for that
+  guest, such as the `running` event when ukpd boots it again, and that gap
+  is billed. A restart of the projector itself checks for this (see
+  "Restarts"); a running projector does not yet.
 - **The events file itself has no built-in cap** (vendor-confirmed — see
   "How it works" above): if nothing ever rotates it, it grows unbounded on
   the same `ukp-run` hostPath `ukpd` depends on. Rotating it is an external,
@@ -314,7 +340,10 @@ These alerts are worth paging on, all about billing correctness:
   seconds were over-billed, and the true close is clamped to zero duration.
 - `window ALERT=restore_discarded reason=… windows=…` — a restart dropped open
   windows it could not trust (see "Restarts"). Those instances are not billed
-  until their next `running` event.
+  until their next `running` event. Expected with `runtime_restarted` when the
+  `ukp-runtime` pod was replaced; any other reason deserves a look.
+- `record ALERT=pending_backlog pending=…` — records have not been written for
+  a long time and pile up in memory and in the checkpoint.
 - `checkpoint ALERT=save_error` — the checkpoint cannot be saved, so no
   records are being appended on this node.
 
@@ -398,13 +427,17 @@ Tests live in `internal/stateprojector`, one file per source file. Notably:
   state even with no old-state field; staying open when the new state is
   unparseable; incremental flush + deterministic ids; unresolved
   attribution failing toward `-` (emit rather than drop),
-- `writer_test.go`: output-file rotation and age-based cleanup,
+- `writer_test.go`: output-file rotation and age-based cleanup, skipping
+  records already at the end of the file, and starting a new line after a
+  cut-off one,
 - `checkpoint_test.go`: a running instance billed across a restart with no
   gap or overlap and its attribution intact, a stop read after the restart
-  closing the restored window, pending records surviving a restart and a
-  failed append, records held back while the checkpoint cannot be saved, the
-  fallback to the legacy offset file, and the cases that drop restored
-  windows,
+  closing the restored window, windows dropped after a ukpd restart, pending
+  records surviving a restart and a failed append, records held back while
+  the checkpoint cannot be saved, the fallback to the legacy offset file, and
+  every case that drops restored windows,
+- `runtime_pod_test.go`: the ukpd start time known only once the pod watch
+  has synced and exactly one running `ukp-runtime` pod is on the node,
 - `lock_test.go`: a second projector waiting until the first releases the
   lock.
 

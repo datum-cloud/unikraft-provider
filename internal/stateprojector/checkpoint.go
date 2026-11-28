@@ -79,8 +79,11 @@ type pendingRecord struct {
 }
 
 type checkpoint struct {
-	Version int             `json:"version"`
-	BootID  string          `json:"boot_id,omitempty"`
+	Version int    `json:"version"`
+	BootID  string `json:"boot_id,omitempty"`
+	// SavedAt is when this checkpoint was written. A ukpd that started
+	// after it has killed every guest the windows describe.
+	SavedAt time.Time       `json:"saved_at"`
 	Events  position        `json:"events"`
 	Windows []savedWindow   `json:"windows"`
 	Pending []pendingRecord `json:"pending,omitempty"`
@@ -134,17 +137,18 @@ func (s *checkpointStore) load() (checkpoint, bool, error) {
 	return cp, true, nil
 }
 
-// legacyOffset returns the offset an earlier version saved, or 0.
-func (s *checkpointStore) legacyOffset() int64 {
+// legacyOffset returns the offset in the plain offset file, and false when
+// there is none or it does not parse.
+func (s *checkpointStore) legacyOffset() (int64, bool) {
 	b, err := os.ReadFile(s.legacyPath)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return n
+	return n, true
 }
 
 // save replaces the checkpoint atomically: a crash leaves either the old one
@@ -152,6 +156,7 @@ func (s *checkpointStore) legacyOffset() int64 {
 func (s *checkpointStore) save(cp checkpoint) error {
 	cp.Version = checkpointVersion
 	cp.BootID = s.bootID
+	cp.SavedAt = time.Now().UTC()
 	b, err := json.Marshal(cp)
 	if err != nil {
 		return err
@@ -159,8 +164,11 @@ func (s *checkpointStore) save(cp checkpoint) error {
 	if err := writeFileAtomic(s.path, b); err != nil {
 		return err
 	}
-	// Best effort: only a rollback reads it.
-	_ = os.WriteFile(s.legacyPath, []byte(strconv.FormatInt(cp.Events.Offset, 10)), 0o644)
+	// Written after the checkpoint, so it never runs ahead of it: resume
+	// reads an offset file ahead of the checkpoint as a sign that an earlier
+	// version ran in between. Only a rollback or that check reads it, so a
+	// failure is not worth stopping for.
+	_ = writeFileAtomic(s.legacyPath, []byte(strconv.FormatInt(cp.Events.Offset, 10)))
 	return nil
 }
 
@@ -194,31 +202,63 @@ func writeFileAtomic(path string, data []byte) error {
 	return dir.Sync()
 }
 
-// resume decides how much of a stored checkpoint still holds, given the
-// current boot id and the events file as it is now (nil when it does not
-// exist). Pending records always hold: they describe usage that already
-// happened. Open windows hold only when the node has not rebooted and the
-// events file is the one the checkpoint read, at least as long as it was.
-// Otherwise events that would have closed a window may be gone, and keeping
-// that window open would bill a stopped instance, so the windows are dropped
-// and their instances bill again from their next running event. When the
-// file is not the one the checkpoint read, reading restarts at its start.
-// The returned reason is empty when the windows hold.
-func resume(cp checkpoint, bootID string, events os.FileInfo) (checkpoint, string) {
+// resumeEnv is what resume checks a checkpoint against.
+type resumeEnv struct {
+	bootID string
+	// events is the events file as it is now; nil when it does not exist.
+	events os.FileInfo
+	// legacyOffset is the plain offset file's value, if hasLegacy.
+	legacyOffset int64
+	hasLegacy    bool
+	// ukpdStartedAt is when ukpd on this node last started, if ukpdKnown.
+	ukpdStartedAt time.Time
+	ukpdKnown     bool
+}
+
+// resume decides how much of a stored checkpoint still holds. Pending
+// records always hold: they describe usage that already happened. Open
+// windows hold only when every guest they describe can still be running and
+// every event that could have closed them is still ahead in the events file:
+//
+//   - ukpd has run without a restart since the checkpoint was saved, and the
+//     node has not rebooted. Guests die with ukpd, and it may not write a
+//     stop event for each of them.
+//   - The events file is the one the checkpoint read, at least as long as it
+//     was. When it is not, reading restarts at its start.
+//   - No earlier version ran after the checkpoint. That version moves the
+//     plain offset file past the checkpoint and bills the events in between
+//     itself, so reading resumes at its offset instead.
+//
+// Keeping a window that fails a check could bill a stopped guest until its
+// next event, so such windows are dropped and their instances are billed
+// again from their next running event. The returned reason is empty when the
+// windows hold.
+func resume(cp checkpoint, env resumeEnv) (checkpoint, string) {
 	var reasons []string
-	if cp.BootID != "" && bootID != "" && cp.BootID != bootID {
+	if cp.BootID != "" && env.bootID != "" && cp.BootID != env.bootID {
 		reasons = append(reasons, "node_rebooted")
 	}
 	switch {
-	case events == nil:
+	case !env.ukpdKnown:
+		reasons = append(reasons, "runtime_unknown")
+	case !env.ukpdStartedAt.Before(cp.SavedAt.Truncate(time.Second)):
+		// The kubelet reports start times to the second, so a start in the
+		// same second as the save counts as after it.
+		reasons = append(reasons, "runtime_restarted")
+	}
+	switch {
+	case env.events == nil:
 		reasons = append(reasons, "events_file_missing")
 		cp.Events = position{}
-	case !cp.Events.sameFile(events):
+	case !cp.Events.sameFile(env.events):
 		reasons = append(reasons, "events_file_replaced")
 		cp.Events = position{}
-	case events.Size() < cp.Events.Offset:
+	case env.events.Size() < cp.Events.Offset:
 		reasons = append(reasons, "events_file_truncated")
 		cp.Events = position{}
+	case env.hasLegacy && env.legacyOffset > cp.Events.Offset:
+		reasons = append(reasons, "checkpoint_stale")
+		cp.Events.Offset = env.legacyOffset
 	}
 	if len(reasons) == 0 {
 		return cp, ""

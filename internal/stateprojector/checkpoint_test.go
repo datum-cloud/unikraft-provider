@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const restartUUID = "a1020cdc-eee4-440a-8b0b-57c4690ae3d0"
@@ -35,7 +38,30 @@ type restartRig struct {
 	done   chan struct{}
 }
 
+// runningRuntime is a synced runtime tracker whose ukpd started at
+// startedAt.
+func runningRuntime(startedAt time.Time) *runtimeTracker {
+	r := newRuntimeTracker("node-1")
+	r.upsert(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{UID: "rt-1", Labels: map[string]string{runtimePodLabel: runtimePodValue}},
+		Spec:       corev1.PodSpec{NodeName: "node-1"},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name:  runtimeContainer,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(startedAt)}},
+		}}},
+	})
+	r.markSynced()
+	return r
+}
+
+// startRig starts a run whose ukpd has been up for an hour, so it predates
+// every checkpoint a test writes.
 func startRig(t *testing.T, dir string, resolve resolver, out recordWriter) *restartRig {
+	t.Helper()
+	return startRigWith(t, dir, resolve, out, runningRuntime(time.Now().Add(-time.Hour)))
+}
+
+func startRigWith(t *testing.T, dir string, resolve resolver, out recordWriter, runtime *runtimeTracker) *restartRig {
 	t.Helper()
 	eventsPath := filepath.Join(dir, "vm-state.events")
 	outPath := filepath.Join(dir, "vm-state.usage")
@@ -52,8 +78,9 @@ func startRig(t *testing.T, dir string, resolve resolver, out recordWriter) *res
 	store := newCheckpointStore(eventsPath)
 	proc := newProcessor(resolve, out, store, st, false, 5*time.Minute)
 	src := newTestFileSource(eventsPath, proc, st)
-	svc := &Service{cfg: Config{EventsPath: eventsPath, OutputPath: outPath}, proc: proc, store: store, source: src, stats: st}
-	from := svc.restore()
+	svc := &Service{cfg: Config{EventsPath: eventsPath, OutputPath: outPath, NodeName: "node-1"},
+		proc: proc, store: store, runtime: runtime, source: src, stats: st}
+	from := svc.restore(context.Background())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &restartRig{svc: svc, out: outPath, cancel: cancel, done: make(chan struct{})}
@@ -171,6 +198,29 @@ func TestRestartFlushContinuesFromWatermark(t *testing.T) {
 	}
 }
 
+// The guests die with ukpd, which may not write a stop for each of them. A
+// restart after ukpd restarted must not keep billing them as running.
+func TestRestartAfterRuntimeRestartDropsWindows(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+
+	first := startRig(t, dir, attributed(), nil)
+	end := appendEvent(t, events, t0, "running")
+	first.waitForOffset(t, end)
+	first.svc.proc.flushDue(t0.Add(5 * time.Minute))
+	first.stop()
+
+	second := startRigWith(t, dir, attributed(), nil, runningRuntime(time.Now().Add(time.Second)))
+	second.waitForOffset(t, end)
+	if n := second.svc.proc.openWindows(); n != 0 {
+		t.Fatalf("%d windows survived a ukpd restart", n)
+	}
+	second.svc.proc.flushDue(t0.Add(12 * time.Minute))
+	if recs := readRecords(t, first.out); len(recs) != 1 {
+		t.Fatalf("expected only the record from before the restart, got %+v", recs)
+	}
+}
+
 // failingWriter fails every append until ok is set.
 type failingWriter struct {
 	next recordWriter
@@ -283,7 +333,7 @@ func TestRestoreFallsBackToLegacyOffset(t *testing.T) {
 	store := newCheckpointStore(events)
 	svc := &Service{cfg: Config{EventsPath: events}, store: store, stats: st,
 		proc: newProcessor(attributed(), newOutputWriter(filepath.Join(dir, "out"), 0, 0, st), store, st, false, time.Minute)}
-	if got := svc.restore(); got.Offset != 42 {
+	if got := svc.restore(context.Background()); got.Offset != 42 {
 		t.Errorf("restore() = %d, want the legacy offset 42", got)
 	}
 }
@@ -324,30 +374,45 @@ func TestResumeDropsWindowsItCannotTrust(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	savedAt := time.Date(2026, 11, 28, 12, 0, 0, 600_000_000, time.UTC)
 	saved := checkpoint{
 		BootID:  "boot-a",
+		SavedAt: savedAt,
 		Events:  positionIn(fi, 80),
 		Windows: []savedWindow{{UUID: restartUUID, RunningSince: t0, ReportedUntil: t0}},
 		Pending: []pendingRecord{{Record: record{ID: "x"}, Cause: "flush"}},
 	}
+	healthy := resumeEnv{bootID: "boot-a", events: fi, legacyOffset: 80, hasLegacy: true,
+		ukpdStartedAt: savedAt.Add(-time.Hour), ukpdKnown: true}
+	with := func(change func(*resumeEnv)) resumeEnv {
+		env := healthy
+		change(&env)
+		return env
+	}
 	cases := []struct {
 		name       string
-		bootID     string
-		events     os.FileInfo
+		env        resumeEnv
 		offset     int64
 		wantReason string
 	}{
-		{"same boot and file", "boot-a", fi, 80, ""},
-		{"no boot id to compare", "", fi, 80, ""},
-		{"node rebooted", "boot-b", fi, 80, "node_rebooted"},
-		{"events file missing", "boot-a", nil, 0, "events_file_missing"},
-		{"events file replaced", "boot-a", replaced, 0, "events_file_replaced"},
-		{"events file truncated", "boot-a", truncatedInfo{fi, 50}, 0, "events_file_truncated"},
-		{"rebooted and replaced", "boot-b", replaced, 0, "node_rebooted,events_file_replaced"},
+		{"nothing changed", healthy, 80, ""},
+		{"no boot id to compare", with(func(e *resumeEnv) { e.bootID = "" }), 80, ""},
+		{"no offset file", with(func(e *resumeEnv) { e.hasLegacy = false }), 80, ""},
+		{"offset file behind the checkpoint", with(func(e *resumeEnv) { e.legacyOffset = 40 }), 80, ""},
+		{"node rebooted", with(func(e *resumeEnv) { e.bootID = "boot-b" }), 80, "node_rebooted"},
+		{"ukpd start unknown", with(func(e *resumeEnv) { e.ukpdKnown = false }), 80, "runtime_unknown"},
+		{"ukpd started after the save", with(func(e *resumeEnv) { e.ukpdStartedAt = savedAt.Add(time.Minute) }), 80, "runtime_restarted"},
+		// The kubelet reports whole seconds.
+		{"ukpd started in the second of the save", with(func(e *resumeEnv) { e.ukpdStartedAt = savedAt.Truncate(time.Second) }), 80, "runtime_restarted"},
+		{"events file missing", with(func(e *resumeEnv) { e.events = nil }), 0, "events_file_missing"},
+		{"events file replaced", with(func(e *resumeEnv) { e.events = replaced }), 0, "events_file_replaced"},
+		{"events file truncated", with(func(e *resumeEnv) { e.events = truncatedInfo{fi, 50} }), 0, "events_file_truncated"},
+		{"an earlier version ran after the save", with(func(e *resumeEnv) { e.legacyOffset = 95 }), 95, "checkpoint_stale"},
+		{"rebooted and replaced", with(func(e *resumeEnv) { e.bootID = "boot-b"; e.events = replaced }), 0, "node_rebooted,events_file_replaced"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, reason := resume(saved, c.bootID, c.events)
+			got, reason := resume(saved, c.env)
 			if reason != c.wantReason {
 				t.Errorf("reason = %q, want %q", reason, c.wantReason)
 			}

@@ -56,7 +56,14 @@ type Config struct {
 	Debug           bool
 	RotateSizeBytes int64
 	RotateMaxAge    time.Duration
+	// NodeName is the node this projector runs on, used to find the
+	// ukp-runtime pod beside it (see runtime_pod.go).
+	NodeName string
 }
+
+// runtimeWait bounds how long a restart waits to learn when ukpd last
+// started before it drops the restored windows instead.
+var runtimeWait = 2 * time.Minute
 
 // Service is the running state-projector: a Kubernetes attribution watch, an
 // event processor, and a tailer of ukpd's events file, wired together.
@@ -68,6 +75,7 @@ type Service struct {
 	pods       *podIndex
 	proc       *processor
 	store      *checkpointStore
+	runtime    *runtimeTracker
 	source     eventSource
 	lockPath   string
 	stats      *stats
@@ -99,6 +107,7 @@ func New(cfg Config) (*Service, error) {
 		pods:       pods,
 		proc:       proc,
 		store:      store,
+		runtime:    newRuntimeTracker(cfg.NodeName),
 		source:     source,
 		lockPath:   cfg.EventsPath + ".lock",
 		stats:      st,
@@ -129,7 +138,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	// Started before the lock wait, so attribution is ready sooner.
-	go watchCluster(ctx, s.clientset, s.pods, s.namespaces)
+	go watchCluster(ctx, s.clientset, s.pods, s.namespaces, s.runtime)
 
 	unlock, err := acquireLock(ctx, s.lockPath)
 	if err != nil {
@@ -140,7 +149,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	defer unlock()
 
-	from := s.restore()
+	from := s.restore(ctx)
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -165,27 +174,55 @@ func (s *Service) Run(ctx context.Context) error {
 // events-file position to resume reading at. With no usable checkpoint it
 // falls back to the offset file earlier versions wrote, with no open
 // windows, which is how every restart behaved before the checkpoint existed.
-func (s *Service) restore() position {
+func (s *Service) restore(ctx context.Context) position {
 	cp, found, err := s.store.load()
 	if err != nil {
 		log.Printf("checkpoint ALERT=unreadable path=%s err=%v (starting without open windows)", s.store.path, err)
 	}
+	legacy, hasLegacy := s.store.legacyOffset()
 	if !found {
-		offset := s.store.legacyOffset()
-		log.Printf("checkpoint none path=%s legacy_offset=%d (starting without open windows)", s.store.path, offset)
-		return position{Offset: offset}
+		log.Printf("checkpoint none path=%s legacy_offset=%d (starting without open windows)", s.store.path, legacy)
+		return position{Offset: legacy}
 	}
-	var events os.FileInfo
+	env := resumeEnv{bootID: s.store.bootID, legacyOffset: legacy, hasLegacy: hasLegacy}
 	if fi, err := os.Stat(s.cfg.EventsPath); err == nil {
-		events = fi
+		env.events = fi
 	}
-	kept, reason := resume(cp, s.store.bootID, events)
+	if len(cp.Windows) > 0 {
+		env.ukpdStartedAt, env.ukpdKnown = s.waitForRuntime(ctx)
+	}
+	kept, reason := resume(cp, env)
 	if reason != "" && len(cp.Windows) > 0 {
 		log.Printf("window ALERT=restore_discarded reason=%s windows=%d "+
 			"(their instances are billed again from their next running event)", reason, len(cp.Windows))
 	}
 	s.proc.restore(kept)
 	return kept.Events
+}
+
+// waitForRuntime waits, up to runtimeWait, until the pod watch knows when
+// ukpd on this node last started. Waiting also lets the pod watch sync, so
+// windows opened while reading the backlog are attributed.
+func (s *Service) waitForRuntime(ctx context.Context) (time.Time, bool) {
+	if s.cfg.NodeName == "" {
+		log.Printf("checkpoint warn=no_node_name (cannot tell whether ukpd restarted; restored windows will be dropped)")
+		return time.Time{}, false
+	}
+	deadline := time.Now().Add(runtimeWait)
+	for {
+		if started, ok := s.runtime.ukpdStartedAt(); ok {
+			log.Printf("checkpoint runtime node=%s ukpd_started_at=%s", s.cfg.NodeName, started.Format(time.RFC3339))
+			return started, true
+		}
+		if time.Now().After(deadline) {
+			return time.Time{}, false
+		}
+		select {
+		case <-ctx.Done():
+			return time.Time{}, false
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // LogBoot logs the resolved configuration before anything can fail: a
@@ -196,7 +233,7 @@ func (s *Service) LogBoot(hostname string) {
 	if s.cfg.KubeconfigPath != "" {
 		authMode = "kubeconfig=" + s.cfg.KubeconfigPath
 	}
-	log.Printf("boot node=%s events_path=%s output=%s flush_interval=%s stats_interval=%s auth=%s debug=%t on_state=%q rotate_size_mb=%d rotate_max_age=%s",
-		hostname, s.cfg.EventsPath, s.cfg.OutputPath, s.cfg.FlushInterval, s.cfg.StatsInterval, authMode, s.cfg.Debug,
+	log.Printf("boot node=%s node_name=%s events_path=%s output=%s flush_interval=%s stats_interval=%s auth=%s debug=%t on_state=%q rotate_size_mb=%d rotate_max_age=%s",
+		hostname, s.cfg.NodeName, s.cfg.EventsPath, s.cfg.OutputPath, s.cfg.FlushInterval, s.cfg.StatsInterval, authMode, s.cfg.Debug,
 		onState, s.cfg.RotateSizeBytes/(1024*1024), s.cfg.RotateMaxAge)
 }

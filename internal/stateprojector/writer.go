@@ -4,10 +4,12 @@
 package stateprojector
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -48,25 +50,77 @@ func newOutputWriter(path string, rotateSizeBytes int64, rotateMaxAge time.Durat
 	return &outputWriter{path: path, rotateSizeBytes: rotateSizeBytes, rotateMaxAge: rotateMaxAge, stats: stats}
 }
 
-// append writes recs as one JSON line each, in a single write.
+// append writes recs as one JSON line each, in a single write. A record
+// whose id is already among the last lines of the file is skipped, so a
+// batch retried after a failed or cut-short write, or appended again after a
+// restart, adds only what is missing. Only this projector appends, and it
+// rotates the file only after a write succeeded, so an earlier attempt is
+// always at the end of the current file. If that attempt was cut short
+// mid-line, a newline goes first, so the cut line cannot swallow the next
+// record.
 func (w *outputWriter) append(recs ...record) error {
+	f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	tail, err := readTail(f, 64*1024+int64(len(recs))*1024)
+	if err != nil {
+		return err
+	}
+	seen := recordIDs(tail)
+
 	var buf []byte
 	for _, rec := range recs {
+		if seen[rec.ID] {
+			log.Printf("record skip reason=already_written id=%s uuid=%s", rec.ID, rec.UUID)
+			continue
+		}
 		b, err := json.Marshal(rec)
 		if err != nil {
 			return err
 		}
 		buf = append(append(buf, b...), '\n')
 	}
-	f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
+	if len(buf) == 0 {
+		return nil
 	}
-	defer func() { _ = f.Close() }()
+	if len(tail) > 0 && tail[len(tail)-1] != '\n' {
+		buf = append([]byte{'\n'}, buf...)
+	}
 	if _, err := f.Write(buf); err != nil {
 		return err
 	}
 	return f.Sync()
+}
+
+// readTail returns up to the last max bytes of f.
+func readTail(f *os.File, max int64) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	n := min(fi.Size(), max)
+	buf := make([]byte, n)
+	if _, err := f.ReadAt(buf, fi.Size()-n); err != nil && err != io.EOF {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// recordIDs returns the ids of the complete records in tail. The first line
+// may be cut by where the tail starts; it does not parse and is ignored.
+func recordIDs(tail []byte) map[string]bool {
+	ids := make(map[string]bool)
+	for line := range bytes.SplitSeq(tail, []byte{'\n'}) {
+		var r struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(line, &r) == nil && r.ID != "" {
+			ids[r.ID] = true
+		}
+	}
+	return ids
 }
 
 // rotateIfNeeded renames the output file once it reaches rotateSizeBytes, so

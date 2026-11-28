@@ -21,6 +21,10 @@ import (
 // flushes this cycle or the next.
 const flushSkipTolerance = 1 * time.Second
 
+// pendingAlertThreshold is how many unwritten records make the write error
+// an alert: at a 5m flush interval it is hours of usage for a busy node.
+const pendingAlertThreshold = 1000
+
 // flushSkipThreshold is how much of the interval must have elapsed before a
 // window is due for a flush. Caps the tolerance at 10% of the interval so it
 // can never reach or exceed the interval itself for a very short one (e.g. a
@@ -256,9 +260,9 @@ func (p *processor) emitWindow(w *window, end time.Time, cause string) {
 
 // persistLocked saves the checkpoint and then appends the pending records.
 // The checkpoint goes first. If the process dies between the two steps, the
-// next run appends the same records again with the same ids, which the
-// billing gateway deduplicates. Appending first would instead let a restart
-// bill the same span again under a different id. When the checkpoint cannot
+// next run appends the same records again, and the writer skips those
+// already in the file. Appending first would instead let a restart bill the
+// same span again under a different id. When the checkpoint cannot
 // be saved, the records wait in memory and are retried with the next commit
 // or flush; a restart in the meantime recomputes them from the last saved
 // checkpoint, so nothing is lost or billed twice. Caller holds the windows
@@ -276,10 +280,12 @@ func (p *processor) persistLocked() {
 	}
 	if err := p.out.append(recs...); err != nil {
 		// Kept in p.pending and in the checkpoint, so the next commit or
-		// flush retries them. A partly written batch is appended again in
-		// full; the gateway drops the repeated ids.
+		// flush retries them; the writer skips any that did get written.
 		p.stats.writeErrors.Add(1)
 		log.Printf("record write_error records=%d err=%v (retried with the next commit or flush)", len(recs), err)
+		if len(p.pending) >= pendingAlertThreshold {
+			log.Printf("record ALERT=pending_backlog pending=%d (the output has not been writable for a while; the checkpoint grows with it)", len(p.pending))
+		}
 		return
 	}
 	for _, pr := range p.pending {
@@ -292,7 +298,7 @@ func (p *processor) persistLocked() {
 	}
 	p.pending = nil
 	// If this save fails, the checkpoint on disk still lists the records
-	// just written, and a restart appends them once more under the same ids.
+	// just written, and the writer skips them when a restart retries them.
 	p.saveLocked()
 	p.out.rotateIfNeeded()
 }
