@@ -3,10 +3,17 @@ kind: Kustomization
 namespace: unikraft-system
 resources:
   - daemonset.yaml
+  - state-projector-daemonset.yaml
   - serviceaccount.yaml
   - state-projector-rbac.yaml
-# CI stamps the commit-pinned tag here at bundle-publish time; the :latest default
-# keeps `kustomize build` and local e2e working (e2e overrides with ukp-runtime:e2e).
+# CI stamps both images here at bundle-publish time; the :latest defaults keep
+# `kustomize build` and local e2e working (e2e overrides both with :e2e).
+#
+# ukp-runtime gets a source tag, src-<tree id of build/ukp-runtime>, plus its
+# digest, so its reference changes only when the runtime's build context does
+# (see .github/workflows/build.yaml). ukp-state-projector gets the commit-pinned
+# tag, which changes with every commit; it runs in its own DaemonSet, so that
+# never touches the ukp-runtime pod.
 images:
   - name: ghcr.io/datum-cloud/ukp-runtime
     newTag: latest

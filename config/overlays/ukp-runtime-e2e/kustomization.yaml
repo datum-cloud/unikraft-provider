@@ -30,4 +30,4 @@ patches:
   - path: state-projector-flush-interval-patch.yaml
     target:
       kind: DaemonSet
-      name: ukp-runtime
+      name: ukp-state-projector

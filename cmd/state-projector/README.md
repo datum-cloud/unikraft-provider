@@ -1,6 +1,6 @@
 # state-projector
 
-A per-node sidecar that turns the Unikraft runtime's `vm.state_change` lifecycle
+A per-node agent that turns the Unikraft runtime's `vm.state_change` lifecycle
 stream into **windowed, project-attributed usage records** for per-second
 compute billing.
 
@@ -33,7 +33,7 @@ gap:
 - and hand a clean, deduplicable record downstream.
 
 That bridging — plus the stateful running-window accounting — is exactly what this
-sidecar does. It deliberately does **not** live in Vector, because Vector's
+agent does. It deliberately does **not** live in Vector, because Vector's
 transform language is stateless per event (it can't accumulate an open running
 window) and has no clean way to maintain a live pod→project index. The split is:
 
@@ -273,21 +273,24 @@ be written at the time.
 
 ## Deployment
 
-The projector is a container in the `ukp-runtime` DaemonSet
-(`config/dependencies/ukp-runtime/daemonset.yaml`), so it runs **once per compute
-node** and ships with the runtime. Deployment is scoped the same way the rest of
-the runtime is:
+The projector runs in its own `ukp-state-projector` DaemonSet
+(`config/dependencies/ukp-runtime/state-projector-daemonset.yaml`), on the same
+nodes as the `ukp-runtime` DaemonSet, so it runs **once per compute node** and
+ships in the same bundle. It is not a container in the `ukp-runtime` pod: a new
+state-projector image would then replace that pod, which kills every guest that
+is awake on the node. The two pods share only the `ukp-run` hostPath
+(`/var/run/ukp`). Deployment is scoped the same way the rest of the runtime is:
 
 - **Real clusters:** via the `unikraft-provider-kustomize` OCIRepository bundle →
   the `ukp-runtime` Flux Kustomization in `datum-infra`
   (`apps/unikraft-system/edge/ukp-runtime.yaml`, overlay
-  `overlays/ukp-runtime`). Publishing the updated bundle rolls the sidecar onto
-  every edge cluster automatically.
-- **RBAC:** the sidecar only watches pods and namespaces (the latter needed to
+  `overlays/ukp-runtime`). Publishing the updated bundle rolls the projector onto
+  every edge cluster automatically, without touching the runtime pods.
+- **RBAC:** the projector only watches pods and namespaces (the latter needed to
   resolve the real project — see "Attribution" above)
   (`ClusterRole ukp-state-projector-pod-reader`: get/list/watch on both) — it
   never updates anything. See `state-projector-rbac.yaml`.
-- **kind e2e:** the sidecar is built via the e2e workflow (repo-root context) and
+- **kind e2e:** the projector is built via the e2e workflow (repo-root context) and
   pinned to `:e2e` in `overlays/ukp-runtime-e2e`.
 
 The Vector side ships separately in `datum-infra`
@@ -433,17 +436,17 @@ rotate deleted reason=age_backstop path=/var/run/ukp/vm-state.usage.1755400000 a
 After an Instance has transitioned to `running` and back on a node:
 
 ```bash
-# Sidecar received events / emitted windows
-kubectl -n unikraft-system logs -l app=ukp-runtime -c state-projector --tail=100
+# Projector received events / emitted windows
+kubectl -n unikraft-system logs -l app=ukp-state-projector --tail=100
 
 # Health at a glance, and anything that went wrong
-kubectl -n unikraft-system logs -l app=ukp-runtime -c state-projector | grep '^.*stats '  | tail -5
-kubectl -n unikraft-system logs -l app=ukp-runtime -c state-projector \
+kubectl -n unikraft-system logs -l app=ukp-state-projector | grep '^.*stats '  | tail -5
+kubectl -n unikraft-system logs -l app=ukp-state-projector \
   | grep -E 'ALERT|WARN|error=|dropped|write_error|resolve failed'
 
 # The usage file it wrote (what Vector tails)
-# NOT -c state-projector: it runs on distroless/static (no shell, no tail).
-# ukpd shares the same ukp-run hostPath and has a real userland.
+# NOT the state-projector pod: it runs on distroless/static (no shell, no tail).
+# ukpd mounts the same ukp-run hostPath and has a real userland.
 kubectl -n unikraft-system exec -it <ukp-runtime-pod> -c ukpd -- \
   tail -20 /var/run/ukp/vm-state.usage
 ```

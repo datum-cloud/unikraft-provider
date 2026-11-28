@@ -1,4 +1,4 @@
-// Command state-projector is a per-node sidecar that turns the Unikraft
+// Command state-projector is a per-node agent that turns the Unikraft
 // runtime's vm.state_change lifecycle stream into windowed,
 // project-attributed usage records for per-second billing. See
 // internal/stateprojector for how it works.
