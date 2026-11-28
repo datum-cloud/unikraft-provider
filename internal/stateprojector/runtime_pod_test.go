@@ -81,3 +81,23 @@ func TestRuntimeTrackerWithoutNodeNameKnowsNothing(t *testing.T) {
 		t.Errorf("state() = %s without a node name, want unknown", status)
 	}
 }
+
+func TestParseLabel(t *testing.T) {
+	for in, want := range map[string]string{
+		"app=ukp-runtime":    "app/ukp-runtime",
+		" app = ukp-runtime": "app/ukp-runtime",
+		"app=":               "error",
+		"=ukp-runtime":       "error",
+		"app":                "error",
+		"":                   "error",
+	} {
+		key, value, err := parseLabel(in)
+		got := key + "/" + value
+		if err != nil {
+			got = "error"
+		}
+		if got != want {
+			t.Errorf("parseLabel(%q) = %s, want %s", in, got, want)
+		}
+	}
+}

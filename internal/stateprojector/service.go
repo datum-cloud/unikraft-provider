@@ -110,9 +110,9 @@ func New(cfg Config) (*Service, error) {
 		runtime.namespace = cfg.RuntimeNamespace
 	}
 	if cfg.RuntimePodLabel != "" {
-		key, value, ok := strings.Cut(cfg.RuntimePodLabel, "=")
-		if !ok || key == "" {
-			return nil, fmt.Errorf("runtime pod label %q: want key=value", cfg.RuntimePodLabel)
+		key, value, err := parseLabel(cfg.RuntimePodLabel)
+		if err != nil {
+			return nil, err
 		}
 		runtime.labelKey, runtime.labelValue = key, value
 	}
@@ -130,6 +130,17 @@ func New(cfg Config) (*Service, error) {
 		lockPath:   cfg.EventsPath + ".lock",
 		stats:      st,
 	}, nil
+}
+
+// parseLabel splits a key=value label selector. Both sides must be set: an
+// empty value would match every pod that lacks the label.
+func parseLabel(s string) (string, string, error) {
+	key, value, ok := strings.Cut(s, "=")
+	key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+	if !ok || key == "" || value == "" {
+		return "", "", fmt.Errorf("runtime pod label %q: want key=value", s)
+	}
+	return key, value, nil
 }
 
 func k8sClientConfig(kubeconfig string) (*rest.Config, error) {
