@@ -102,10 +102,16 @@ jobs:
       && needs.validate-kustomize.result == 'success'
       && needs.runtime-image-tag.result == 'success'
       && (needs.publish-runtime-image.result == 'success' || needs.publish-runtime-image.result == 'skipped')
-    # Serialises the check-then-tag below across runs for the same source, so
-    # two runs that built the same tree cannot both write the tag.
+    # Serialises the check-then-tag below across the runs that may write the
+    # source tag, so two of them cannot both write it. Every other run only
+    # reads, so it gets a group of its own: GitHub keeps one pending job per
+    # group and cancels the others, and a cancelled pin skips its bundle.
     concurrency:
-      group: ukp-runtime-${{ needs.runtime-image-tag.outputs.tag }}
+      group: >-
+        ${{ needs.publish-runtime-image.result == 'success'
+        && (github.ref == 'refs/heads/main' || github.event_name == 'release')
+        && format('ukp-runtime-{0}', needs.runtime-image-tag.outputs.tag)
+        || format('ukp-runtime-pin-{0}', github.run_id) }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
