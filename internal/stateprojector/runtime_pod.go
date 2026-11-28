@@ -1,9 +1,9 @@
-// This file follows the ukp-runtime pod on this node, so a restarted
-// projector can tell whether ukpd restarted since its checkpoint was saved.
-// Every guest is a child of ukpd and dies with it, and ukpd may not write a
-// stop event for each one. A window restored across a ukpd restart could then
-// bill a guest that no longer runs, so restore (service.go) drops such
-// windows.
+// This file follows the ukp-runtime pod on this node, so the processor knows
+// when ukpd last started. Every guest is a child of ukpd and dies with it,
+// and ukpd may not write a stop event for each one, so a window that began
+// before that start could bill a guest that no longer runs. The processor
+// settles such windows (processor.sweepRuntimeLocked), and a restart without
+// a known start time drops the windows it restores (resume).
 
 package stateprojector
 

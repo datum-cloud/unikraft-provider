@@ -198,9 +198,8 @@ spec:
             - -rotate-size-mb=64
             - -rotate-max-age=48h
           env:
-            # After a restart the projector checks whether ukpd on this node
-            # restarted since its checkpoint, because the guests die with it.
-            # It finds the ukp-runtime pod by this node name.
+            # The projector follows ukpd on this node, because the guests die
+            # with it, and finds the ukp-runtime pod by this node name.
             - name: NODE_NAME
               valueFrom:
                 fieldRef:

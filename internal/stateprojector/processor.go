@@ -69,6 +69,10 @@ type processor struct {
 	debug    bool
 	interval time.Duration
 
+	// runtimeStart reports when ukpd on this node last started, and false
+	// while that is not known. nil skips the ukpd restart check.
+	runtimeStart func() (time.Time, bool)
+
 	// Guarded by the windows lock, like the windows themselves.
 	pos     position        // how far into the events file the windows reach
 	pending []pendingRecord // accounted for, not yet appended
@@ -140,9 +144,18 @@ func (p *processor) HandleEvent(ev stateChange, at position) {
 	}
 	enteredOn := newState == onState
 
+	// An event from the current ukpd means every event of an older one has
+	// been read, so the windows its guests left behind can be settled first.
+	if started, ok := p.runtimeStarted(); ok && !ts.Before(started) {
+		p.sweepRuntimeLocked(started)
+	}
+
 	if enteredOn {
 		w, created := p.windows.getOrOpen(uuid, ts)
 		if !created {
+			if ts.After(w.confirmedAt) {
+				w.confirmedAt = ts
+			}
 			p.debugf("event noop reason=already_running uuid=%s prev=%q new=%q running_since=%s",
 				uuid, oldState, newState, w.runningSince.Format(time.RFC3339))
 			return
@@ -216,6 +229,12 @@ func (p *processor) periodicFlush(ctx context.Context) {
 func (p *processor) flushDue(now time.Time) {
 	p.windows.Lock()
 	defer p.windows.Unlock()
+	swept := false
+	// The tailer reads a new line within its poll interval, so by now every
+	// event an older ukpd wrote before the current one started has been read.
+	if started, ok := p.runtimeStarted(); ok && now.Sub(started) >= runtimeSettle {
+		swept = p.sweepRuntimeLocked(started)
+	}
 	var flushed, skipped int
 	threshold := flushSkipThreshold(p.interval)
 	for _, w := range p.windows.all() {
@@ -226,12 +245,62 @@ func (p *processor) flushDue(now time.Time) {
 		p.emitWindow(w, now, "flush")
 		flushed++
 	}
-	if flushed > 0 || len(p.pending) > 0 {
+	if swept || flushed > 0 || len(p.pending) > 0 {
 		p.persistLocked()
 	}
 	if open := p.windows.len(); open > 0 {
 		p.debugf("window flush_cycle open=%d flushed=%d skipped=%d", open, flushed, skipped)
 	}
+}
+
+// runtimeSettle is how long after ukpd started a flush waits before it
+// settles the windows of an older ukpd: well past the tailer's poll
+// interval, and past the second the kubelet rounds the start time to.
+const runtimeSettle = 5 * time.Second
+
+func (p *processor) runtimeStarted() (time.Time, bool) {
+	if p.runtimeStart == nil {
+		return time.Time{}, false
+	}
+	return p.runtimeStart()
+}
+
+// sweepRuntimeLocked settles the windows ukpd's last restart left behind.
+// Every guest is a child of ukpd and dies with it, and ukpd may not write a
+// stop event for each one. A window that began before ukpd last started
+// belongs to a guest that died then:
+//
+//   - If ukpd has reported it running since, the window starts over at that
+//     report, so the outage is not billed.
+//   - Otherwise the window is dropped, and the instance is billed again from
+//     its next running event.
+//
+// Either way, the time between the window's last record and the guest's
+// death is not billed. The kubelet reports the start to the second, so an
+// event in that second counts as the new ukpd's. Reports whether anything
+// changed. Caller holds the windows lock.
+func (p *processor) sweepRuntimeLocked(started time.Time) bool {
+	var dropped, restarted int
+	for _, w := range p.windows.all() {
+		if !w.runningSince.Before(started) {
+			continue
+		}
+		if !w.confirmedAt.Before(started) {
+			w.runningSince, w.reportedUntil, w.records = w.confirmedAt, w.confirmedAt, 0
+			restarted++
+			continue
+		}
+		p.windows.delete(w.uuid)
+		dropped++
+	}
+	if dropped+restarted == 0 {
+		return false
+	}
+	p.stats.windowsClosed.Add(int64(dropped))
+	log.Printf("window ALERT=runtime_restarted ukpd_started_at=%s dropped=%d restarted=%d open_windows=%d "+
+		"(guests died with an older ukpd; dropped ones bill again from their next running event)",
+		started.Format(time.RFC3339), dropped, restarted, p.windows.len())
+	return true
 }
 
 // emitWindow accounts a windowed usage record covering [w.reportedUntil, end]
@@ -326,7 +395,7 @@ func (p *processor) saveLocked() bool {
 func (p *processor) snapshotLocked() checkpoint {
 	cp := checkpoint{Events: p.pos, Pending: p.pending}
 	for _, w := range p.windows.all() {
-		sw := savedWindow{UUID: w.uuid, RunningSince: w.runningSince, ReportedUntil: w.reportedUntil}
+		sw := savedWindow{UUID: w.uuid, RunningSince: w.runningSince, ReportedUntil: w.reportedUntil, ConfirmedAt: w.confirmedAt}
 		if w.resolved != nil {
 			sw.Attribution = &savedInfo{
 				Project:     w.resolved.project,
@@ -348,7 +417,10 @@ func (p *processor) restore(cp checkpoint) {
 	p.windows.Lock()
 	defer p.windows.Unlock()
 	for _, sw := range cp.Windows {
-		w := &window{uuid: sw.UUID, runningSince: sw.RunningSince, reportedUntil: sw.ReportedUntil}
+		w := &window{uuid: sw.UUID, runningSince: sw.RunningSince, reportedUntil: sw.ReportedUntil, confirmedAt: sw.ConfirmedAt}
+		if w.confirmedAt.IsZero() {
+			w.confirmedAt = w.runningSince
+		}
 		if a := sw.Attribution; a != nil {
 			w.resolved = &info{project: a.Project, instance: a.Instance, vcpuMilli: a.VcpuMilli, memoryBytes: a.MemoryBytes}
 		}

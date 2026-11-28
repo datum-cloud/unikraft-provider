@@ -54,11 +54,11 @@ func runningRuntime(startedAt time.Time) *runtimeTracker {
 	return r
 }
 
-// startRig starts a run whose ukpd has been up for an hour, so it predates
-// every checkpoint a test writes.
+// startRig starts a run whose ukpd started an hour before t0, so it predates
+// every event a test writes.
 func startRig(t *testing.T, dir string, resolve resolver, out recordWriter) *restartRig {
 	t.Helper()
-	return startRigWith(t, dir, resolve, out, runningRuntime(time.Now().Add(-time.Hour)))
+	return startRigWith(t, dir, resolve, out, runningRuntime(t0.Add(-time.Hour)))
 }
 
 func startRigWith(t *testing.T, dir string, resolve resolver, out recordWriter, runtime *runtimeTracker) *restartRig {
@@ -77,6 +77,7 @@ func startRigWith(t *testing.T, dir string, resolve resolver, out recordWriter, 
 	st := &stats{}
 	store := newCheckpointStore(eventsPath)
 	proc := newProcessor(resolve, out, store, st, false, 5*time.Minute)
+	proc.runtimeStart = runtime.ukpdStartedAt
 	src := newTestFileSource(eventsPath, proc, st)
 	svc := &Service{cfg: Config{EventsPath: eventsPath, OutputPath: outPath, NodeName: "node-1"},
 		proc: proc, store: store, runtime: runtime, source: src, stats: st}
@@ -210,14 +211,136 @@ func TestRestartAfterRuntimeRestartDropsWindows(t *testing.T) {
 	first.svc.proc.flushDue(t0.Add(5 * time.Minute))
 	first.stop()
 
-	second := startRigWith(t, dir, attributed(), nil, runningRuntime(time.Now().Add(time.Second)))
+	// ukpd restarted while no projector ran, and wrote no stop event.
+	second := startRigWith(t, dir, attributed(), nil, runningRuntime(t0.Add(6*time.Minute)))
 	second.waitForOffset(t, end)
+	second.svc.proc.flushDue(t0.Add(12 * time.Minute))
 	if n := second.svc.proc.openWindows(); n != 0 {
 		t.Fatalf("%d windows survived a ukpd restart", n)
 	}
-	second.svc.proc.flushDue(t0.Add(12 * time.Minute))
 	if recs := readRecords(t, first.out); len(recs) != 1 {
 		t.Fatalf("expected only the record from before the restart, got %+v", recs)
+	}
+}
+
+// Events the old ukpd wrote before it stopped are read first and close
+// windows at their own time; the new ukpd's running event opens a fresh one.
+func TestRestartReadsOldRuntimeEventsFirst(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+
+	first := startRig(t, dir, attributed(), nil)
+	end := appendEvent(t, events, t0, "running")
+	first.waitForOffset(t, end)
+	first.svc.proc.flushDue(t0.Add(5 * time.Minute))
+	first.stop()
+
+	appendEvent(t, events, t0.Add(5*time.Minute+30*time.Second), "standby") // old ukpd parks it
+	end = appendEvent(t, events, t0.Add(6*time.Minute+10*time.Second), "running")
+
+	second := startRigWith(t, dir, attributed(), nil, runningRuntime(t0.Add(6*time.Minute)))
+	second.waitForOffset(t, end)
+	second.svc.proc.flushDue(t0.Add(12 * time.Minute))
+
+	recs := readRecords(t, first.out)
+	want := []string{
+		windowID(restartUUID, t0, t0.Add(5*time.Minute)),
+		windowID(restartUUID, t0.Add(5*time.Minute), t0.Add(5*time.Minute+30*time.Second)),
+		windowID(restartUUID, t0.Add(6*time.Minute+10*time.Second), t0.Add(12*time.Minute)),
+	}
+	if len(recs) != len(want) {
+		t.Fatalf("got %d records, want %d: %+v", len(recs), len(want), recs)
+	}
+	for i := range want {
+		if recs[i].ID != want[i] {
+			t.Errorf("record %d = %s..%s, want span %d of the expected three", i, recs[i].Start, recs[i].End, i)
+		}
+	}
+}
+
+// settableRuntime lets a test change when ukpd last started.
+type settableRuntime struct {
+	started time.Time
+	known   bool
+}
+
+func (r *settableRuntime) ukpdStartedAt() (time.Time, bool) { return r.started, r.known }
+
+func liveProcessor(t *testing.T, rt *settableRuntime) (*processor, string) {
+	t.Helper()
+	p, out := newTestProcessor(t, restartUUID, 1000, 1<<30)
+	p.runtimeStart = rt.ukpdStartedAt
+	return p, out
+}
+
+func running(uuid string, at time.Time) stateChange {
+	return stateChange{Timestamp: at.Format(time.RFC3339Nano), Data: map[string]any{"vm": uuid, "new": "running"}}
+}
+
+// ukpd restarts while the projector keeps running. The guest it boots again
+// gets a fresh window from its running event; a guest it does not bring back
+// stops being billed. The outage is billed for neither.
+func TestLiveRuntimeRestart(t *testing.T) {
+	const other = "b2020cdc-eee4-440a-8b0b-57c4690ae3d0"
+	rt := &settableRuntime{started: t0.Add(-time.Hour), known: true}
+	p, out := liveProcessor(t, rt)
+
+	p.handle(running(restartUUID, t0))
+	p.handle(running(other, t0))
+	p.flushDue(t0.Add(5 * time.Minute))
+
+	rt.started = t0.Add(7 * time.Minute) // ukpd restarts; the guests die
+	p.handle(running(restartUUID, t0.Add(7*time.Minute+20*time.Second)))
+	p.flushDue(t0.Add(15 * time.Minute))
+
+	if n := p.openWindows(); n != 1 {
+		t.Fatalf("open windows = %d, want only the guest ukpd brought back", n)
+	}
+	var restarted, gone []record
+	for _, r := range readRecords(t, out) {
+		if r.UUID == restartUUID {
+			restarted = append(restarted, r)
+		} else {
+			gone = append(gone, r)
+		}
+	}
+	if len(gone) != 1 || gone[0].End != t0.Add(5*time.Minute).Format(time.RFC3339) {
+		t.Errorf("the guest that did not come back was billed %+v, want only up to its last record", gone)
+	}
+	if len(restarted) != 2 ||
+		restarted[1].ID != windowID(restartUUID, t0.Add(7*time.Minute+20*time.Second), t0.Add(15*time.Minute)) {
+		t.Errorf("the guest that came back was billed %+v, want 0-5m and then from its new running event", restarted)
+	}
+}
+
+// The new ukpd's running event can be read before the pod watch reports the
+// restart. The window then spans the outage until the restart is known, and
+// starts over at that event.
+func TestLiveRuntimeRestartLearnedLate(t *testing.T) {
+	rt := &settableRuntime{started: t0.Add(-time.Hour), known: true}
+	p, out := liveProcessor(t, rt)
+
+	p.handle(running(restartUUID, t0))
+	p.flushDue(t0.Add(5 * time.Minute))
+	p.handle(running(restartUUID, t0.Add(7*time.Minute+20*time.Second))) // restart not known yet
+
+	rt.started = t0.Add(7 * time.Minute)
+	p.flushDue(t0.Add(15 * time.Minute))
+
+	recs := readRecords(t, out)
+	if len(recs) != 2 || recs[1].ID != windowID(restartUUID, t0.Add(7*time.Minute+20*time.Second), t0.Add(15*time.Minute)) {
+		t.Fatalf("records = %+v, want 0-5m and then from the new running event", recs)
+	}
+}
+
+// Until the start of ukpd is known, nothing is dropped.
+func TestUnknownRuntimeKeepsWindows(t *testing.T) {
+	rt := &settableRuntime{}
+	p, _ := liveProcessor(t, rt)
+	p.handle(running(restartUUID, t0))
+	p.flushDue(t0.Add(5 * time.Minute))
+	if p.openWindows() != 1 {
+		t.Fatal("a window was dropped while the start of ukpd was unknown")
 	}
 }
 
@@ -382,8 +505,7 @@ func TestResumeDropsWindowsItCannotTrust(t *testing.T) {
 		Windows: []savedWindow{{UUID: restartUUID, RunningSince: t0, ReportedUntil: t0}},
 		Pending: []pendingRecord{{Record: record{ID: "x"}, Cause: "flush"}},
 	}
-	healthy := resumeEnv{bootID: "boot-a", events: fi, legacyOffset: 80, hasLegacy: true,
-		ukpdStartedAt: savedAt.Add(-time.Hour), ukpdKnown: true}
+	healthy := resumeEnv{bootID: "boot-a", events: fi, legacyOffset: 80, hasLegacy: true, ukpdKnown: true}
 	with := func(change func(*resumeEnv)) resumeEnv {
 		env := healthy
 		change(&env)
@@ -401,9 +523,6 @@ func TestResumeDropsWindowsItCannotTrust(t *testing.T) {
 		{"offset file behind the checkpoint", with(func(e *resumeEnv) { e.legacyOffset = 40 }), 80, ""},
 		{"node rebooted", with(func(e *resumeEnv) { e.bootID = "boot-b" }), 80, "node_rebooted"},
 		{"ukpd start unknown", with(func(e *resumeEnv) { e.ukpdKnown = false }), 80, "runtime_unknown"},
-		{"ukpd started after the save", with(func(e *resumeEnv) { e.ukpdStartedAt = savedAt.Add(time.Minute) }), 80, "runtime_restarted"},
-		// The kubelet reports whole seconds.
-		{"ukpd started in the second of the save", with(func(e *resumeEnv) { e.ukpdStartedAt = savedAt.Truncate(time.Second) }), 80, "runtime_restarted"},
 		{"events file missing", with(func(e *resumeEnv) { e.events = nil }), 0, "events_file_missing"},
 		{"events file replaced", with(func(e *resumeEnv) { e.events = replaced }), 0, "events_file_replaced"},
 		{"events file truncated", with(func(e *resumeEnv) { e.events = truncatedInfo{fi, 50} }), 0, "events_file_truncated"},
@@ -494,5 +613,23 @@ func TestFailedSaveLeavesOffsetFileBehind(t *testing.T) {
 	}
 	if got, _ := store.legacyOffset(); got != 10 {
 		t.Errorf("offset file = %d after a failed save, want 10", got)
+	}
+}
+
+// A new ukpd that reports a guest starting before running must not close
+// the dead guest's window at that event, which would bill the outage.
+func TestNewRuntimeStartingEventDoesNotBillOutage(t *testing.T) {
+	rt := &settableRuntime{started: t0.Add(-time.Hour), known: true}
+	p, out := liveProcessor(t, rt)
+	p.handle(running(restartUUID, t0))
+	p.flushDue(t0.Add(5 * time.Minute))
+
+	rt.started = t0.Add(7 * time.Minute)
+	p.handle(stateChange{Timestamp: t0.Add(7*time.Minute + 5*time.Second).Format(time.RFC3339Nano),
+		Data: map[string]any{"vm": restartUUID, "new": "starting"}})
+
+	recs := readRecords(t, out)
+	if len(recs) != 1 {
+		t.Fatalf("records = %+v, want only the 0-5m record", recs)
 	}
 }

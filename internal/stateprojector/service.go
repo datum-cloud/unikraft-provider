@@ -57,7 +57,8 @@ type Config struct {
 	RotateSizeBytes int64
 	RotateMaxAge    time.Duration
 	// NodeName is the node this projector runs on, used to find the
-	// ukp-runtime pod beside it (see runtime_pod.go).
+	// ukp-runtime pod beside it and follow when ukpd starts (see
+	// runtime_pod.go).
 	NodeName string
 }
 
@@ -99,6 +100,8 @@ func New(cfg Config) (*Service, error) {
 	store := newCheckpointStore(cfg.EventsPath)
 	proc := newProcessor(pods, out, store, st, cfg.Debug, cfg.FlushInterval)
 	source := newFileSource(cfg.EventsPath, proc, st)
+	runtime := newRuntimeTracker(cfg.NodeName)
+	proc.runtimeStart = runtime.ukpdStartedAt
 
 	return &Service{
 		cfg:        cfg,
@@ -107,7 +110,7 @@ func New(cfg Config) (*Service, error) {
 		pods:       pods,
 		proc:       proc,
 		store:      store,
-		runtime:    newRuntimeTracker(cfg.NodeName),
+		runtime:    runtime,
 		source:     source,
 		lockPath:   cfg.EventsPath + ".lock",
 		stats:      st,
@@ -189,7 +192,7 @@ func (s *Service) restore(ctx context.Context) position {
 		env.events = fi
 	}
 	if len(cp.Windows) > 0 {
-		env.ukpdStartedAt, env.ukpdKnown = s.waitForRuntime(ctx)
+		_, env.ukpdKnown = s.waitForRuntime(ctx)
 	}
 	kept, reason := resume(cp, env)
 	if reason != "" && len(cp.Windows) > 0 {

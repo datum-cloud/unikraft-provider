@@ -61,6 +61,7 @@ type savedWindow struct {
 	UUID          string     `json:"uuid"`
 	RunningSince  time.Time  `json:"running_since"`
 	ReportedUntil time.Time  `json:"reported_until"`
+	ConfirmedAt   time.Time  `json:"confirmed_at"`
 	Attribution   *savedInfo `json:"attribution,omitempty"`
 }
 
@@ -210,19 +211,19 @@ type resumeEnv struct {
 	// legacyOffset is the plain offset file's value, if hasLegacy.
 	legacyOffset int64
 	hasLegacy    bool
-	// ukpdStartedAt is when ukpd on this node last started, if ukpdKnown.
-	ukpdStartedAt time.Time
-	ukpdKnown     bool
+	// ukpdKnown reports whether the start time of ukpd on this node is
+	// known.
+	ukpdKnown bool
 }
 
 // resume decides how much of a stored checkpoint still holds. Pending
 // records always hold: they describe usage that already happened. Open
-// windows hold only when every guest they describe can still be running and
-// every event that could have closed them is still ahead in the events file:
+// windows hold only when every event that could have closed them is still
+// ahead in the events file, and a later ukpd restart can be recognised:
 //
-//   - ukpd has run without a restart since the checkpoint was saved, and the
-//     node has not rebooted. Guests die with ukpd, and it may not write a
-//     stop event for each of them.
+//   - The start time of ukpd on this node is known, so the processor can
+//     drop or restart the windows of guests that died with an older ukpd
+//     (processor.sweepRuntimeLocked). The node has not rebooted.
 //   - The events file is the one the checkpoint read, at least as long as it
 //     was. When it is not, reading restarts at its start.
 //   - No earlier version ran after the checkpoint. That version moves the
@@ -238,13 +239,8 @@ func resume(cp checkpoint, env resumeEnv) (checkpoint, string) {
 	if cp.BootID != "" && env.bootID != "" && cp.BootID != env.bootID {
 		reasons = append(reasons, "node_rebooted")
 	}
-	switch {
-	case !env.ukpdKnown:
+	if !env.ukpdKnown {
 		reasons = append(reasons, "runtime_unknown")
-	case !env.ukpdStartedAt.Before(cp.SavedAt.Truncate(time.Second)):
-		// The kubelet reports start times to the second, so a start in the
-		// same second as the save counts as after it.
-		reasons = append(reasons, "runtime_restarted")
 	}
 	switch {
 	case env.events == nil:
