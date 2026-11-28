@@ -26,8 +26,12 @@ spec:
       # pulls ukpd's :45233 endpoints directly), not by annotation-based
       # discovery — so no prometheus.io/scrape annotations here.
     spec:
-      # Service account for the state-projector sidecar's pod-read RBAC (it
-      # correlates guest IPs -> provider Pods to attribute usage to a project).
+      # The state-projector, which uses this account's pod-read RBAC, runs in
+      # its own DaemonSet (state-projector-daemonset.yaml), so a new
+      # state-projector image does not replace this pod. Every change to this
+      # pod template replaces the pod on each compute node and kills the
+      # guests that are awake there; see the README section "Releases restart
+      # the runtime only when it changes".
       serviceAccountName: ukp-runtime
       hostNetwork: true
       hostIPC: true
@@ -170,58 +174,6 @@ spec:
             - name: host-machine-id
               mountPath: /var/lib/dbus/machine-id
               readOnly: true
-        # Per-second usage billing: tails the vm.state_change file sink,
-        # attributes each instance to its project (via the provider Pod whose
-        # container status containerID matches the ukpd instance uuid), and
-        # appends windowed usage JSONL to /var/run/ukp/vm-state.usage for the
-        # edge billing-usage-collector Vector agent to tail. See
-        # docs/enhancements/per-second-usage-billing/.
-        - name: state-projector
-          image: ghcr.io/datum-cloud/ukp-state-projector:latest
-          imagePullPolicy: IfNotPresent
-          # Verbose while per-second billing is being validated: -debug adds a
-          # line per event, per attribution and per pod-index change, on top of
-          # the always-on window/record lines and the stats heartbeat. Drop that
-          # arg once the pipeline is trusted — on a busy node it is chatty.
-          args:
-            - -events-path=/var/run/ukp/vm-state.events
-            - -output=/var/run/ukp/vm-state.usage
-            - -stats-interval=1m
-            - -debug=true
-            # The output file lives on ukp-run, a hostPath ukpd also depends
-            # on — left unbounded it can fill that volume. state-projector
-            # rotates by rename (safe for anything already tailing the file,
-            # see README "Rotation") once it hits 64MB; -rotate-max-age is a
-            # disk-safety backstop, not the primary cleanup path — that's
-            # Vector's job, once it exists, since only it knows a file was
-            # fully shipped.
-            - -rotate-size-mb=64
-            - -rotate-max-age=48h
-          env:
-            # The projector follows ukpd on this node, because the guests die
-            # with it, and finds the ukp-runtime pod by this node name.
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 200m
-              memory: 256Mi
-          securityContext:
-            privileged: true
-          volumeMounts:
-            # Tails /run/ukp/vm-state.events (ukpd's file-type log sink) and
-            # appends enriched usage to /run/ukp/vm-state.usage (== both
-            # under /var/run/ukp in-container). No longer mounts ukp-data:
-            # attribution now joins on the ukpd instance uuid via the
-            # provider Pod's container status containerID (see
-            # internal/stateprojector/pod_index.go's resolve()), not vmm.json.
-            - name: ukp-run
-              mountPath: /var/run/ukp
       volumes:
         # Persistent runtime data lives on the node's XFS-quota UserVolume,
         # which Talos mounts at /var/mnt/ukp (the default /var is not a

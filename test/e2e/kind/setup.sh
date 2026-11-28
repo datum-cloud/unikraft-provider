@@ -49,7 +49,7 @@ log "load images into kind"
 docker tag "$RUNTIME_IMAGE" ghcr.io/datum-cloud/ukp-runtime:e2e
 kind load docker-image ghcr.io/datum-cloud/ukp-runtime:e2e --name $CLUSTER >/dev/null
 kind load docker-image "$PROVIDER_IMAGE" --name $CLUSTER >/dev/null
-# The state-projector sidecar runs a separate image. It builds from this repo
+# The state-projector DaemonSet runs a separate image. It builds from this repo
 # with no vendor secrets (unlike ukp-runtime), so default to building it here so
 # the ukp-runtime-e2e overlay's :e2e pin resolves; allow a prebuilt
 # STATE_PROJECTOR_IMAGE to override.
@@ -94,6 +94,7 @@ kubectl label node "$NODE" compute.datumapis.com/runtime=unikraft --overwrite >/
 # imperative patches here.
 kubectl apply -k "$repo/config/overlays/ukp-runtime-e2e" >/dev/null
 kubectl -n unikraft-system rollout status ds/ukp-runtime --timeout=180s
+kubectl -n unikraft-system rollout status ds/ukp-state-projector --timeout=180s
 
 log "compute API (Flux OCIRepository is v1 in current Flux)"
 tmp=$(mktemp -d); cp -r "$repo/config/dependencies/compute" "$tmp/"
