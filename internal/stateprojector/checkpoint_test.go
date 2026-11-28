@@ -1,0 +1,374 @@
+// Tests for checkpoint.go and the restart path in processor.go and
+// service.go: a restarted projector bills exactly what one that never
+// stopped would have.
+
+package stateprojector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+const restartUUID = "a1020cdc-eee4-440a-8b0b-57c4690ae3d0"
+
+// t0 carries nanoseconds on purpose: a checkpoint that rounded times would
+// change the record ids after a restart.
+var t0 = time.Date(2026, 11, 28, 10, 0, 0, 123456789, time.UTC)
+
+func eventLine(at time.Time, newState string) string {
+	return fmt.Sprintf(`{"type":"vm.state_change","timestamp":%q,"data":{"vm":%q,"new":%q}}`,
+		at.Format(time.RFC3339Nano), restartUUID, newState)
+}
+
+// restartRig is one run of the projector against files in dir: the same
+// wiring as New, minus the Kubernetes client.
+type restartRig struct {
+	svc    *Service
+	out    string
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func startRig(t *testing.T, dir string, resolve resolver, out recordWriter) *restartRig {
+	t.Helper()
+	eventsPath := filepath.Join(dir, "vm-state.events")
+	outPath := filepath.Join(dir, "vm-state.usage")
+	if out == nil {
+		out = newOutputWriter(outPath, 0, 0, &stats{})
+	}
+	// ukpd's sink creates the file; it already exists by the time events flow.
+	f, err := os.OpenFile(eventsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	st := &stats{}
+	store := newCheckpointStore(eventsPath)
+	proc := newProcessor(resolve, out, store, st, false, 5*time.Minute)
+	src := newTestFileSource(eventsPath, proc, st)
+	svc := &Service{cfg: Config{EventsPath: eventsPath, OutputPath: outPath}, proc: proc, store: store, source: src, stats: st}
+	from := svc.restore()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &restartRig{svc: svc, out: outPath, cancel: cancel, done: make(chan struct{})}
+	go func() { defer close(r.done); _ = src.Run(ctx, from) }()
+	t.Cleanup(r.stop)
+	return r
+}
+
+func (r *restartRig) stop() {
+	r.cancel()
+	<-r.done
+}
+
+// waitForOffset blocks until the processor's state reaches offset in the
+// events file.
+func (r *restartRig) waitForOffset(t *testing.T, offset int64) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.svc.proc.windows.Lock()
+		got := r.svc.proc.pos.Offset
+		r.svc.proc.windows.Unlock()
+		if got == offset {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("processor reached offset %d, want %d", got, offset)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func attributed() *fakeResolver {
+	return &fakeResolver{infos: map[string]*info{
+		restartUUID: {project: "my-project", instance: "web-1", vcpuMilli: 1000, memoryBytes: 1 << 30},
+	}}
+}
+
+func appendEvent(t *testing.T, path string, at time.Time, newState string) int64 {
+	t.Helper()
+	appendLine(t, path, eventLine(at, newState))
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Size()
+}
+
+// The regression this file exists for: a running instance must keep being
+// billed across a projector restart, with no gap and no overlap, and with the
+// attribution it had, even before the pod watch is back.
+func TestRestartKeepsBillingRunningInstance(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+
+	first := startRig(t, dir, attributed(), nil)
+	end := appendEvent(t, events, t0, "running")
+	first.waitForOffset(t, end)
+	first.svc.proc.flushDue(t0.Add(5 * time.Minute))
+	first.stop()
+
+	// The instance stops while no projector is running.
+	end = appendEvent(t, events, t0.Add(7*time.Minute), "stopped")
+
+	// No attribution source at all: it has to come from the checkpoint.
+	second := startRig(t, dir, &fakeResolver{infos: map[string]*info{}}, nil)
+	second.waitForOffset(t, end)
+	if n := second.svc.proc.openWindows(); n != 0 {
+		t.Fatalf("the stop event read after the restart did not close the window; %d open", n)
+	}
+
+	recs := readRecords(t, first.out)
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d: %+v", len(recs), recs)
+	}
+	wantIDs := []string{
+		windowID(restartUUID, t0, t0.Add(5*time.Minute)),
+		windowID(restartUUID, t0.Add(5*time.Minute), t0.Add(7*time.Minute)),
+	}
+	for i, r := range recs {
+		if r.ID != wantIDs[i] {
+			t.Errorf("record %d id = %s, want %s (span moved or lost precision)", i, r.ID, wantIDs[i])
+		}
+		if r.Project != "my-project" || r.Instance != "web-1" || r.VcpuMilli != 1000 {
+			t.Errorf("record %d lost its attribution: %+v", i, r)
+		}
+	}
+	if total := recs[0].DurationS + recs[1].DurationS; total != 420 {
+		t.Errorf("billed %vs in total, want 420", total)
+	}
+}
+
+// A window still open at the restart is flushed from where the last record
+// ended, so the time the projector was down is billed once.
+func TestRestartFlushContinuesFromWatermark(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+
+	first := startRig(t, dir, attributed(), nil)
+	end := appendEvent(t, events, t0, "running")
+	first.waitForOffset(t, end)
+	first.svc.proc.flushDue(t0.Add(5 * time.Minute))
+	first.stop()
+
+	second := startRig(t, dir, attributed(), nil)
+	second.waitForOffset(t, end)
+	second.svc.proc.flushDue(t0.Add(12 * time.Minute))
+
+	recs := readRecords(t, first.out)
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d: %+v", len(recs), recs)
+	}
+	if want := windowID(restartUUID, t0.Add(5*time.Minute), t0.Add(12*time.Minute)); recs[1].ID != want {
+		t.Errorf("flush after restart = %+v, want the span from the last record's end", recs[1])
+	}
+}
+
+// failingWriter fails every append until ok is set.
+type failingWriter struct {
+	next recordWriter
+	ok   bool
+}
+
+func (w *failingWriter) append(recs ...record) error {
+	if !w.ok {
+		return errors.New("disk full")
+	}
+	return w.next.append(recs...)
+}
+func (w *failingWriter) rotateIfNeeded()      {}
+func (w *failingWriter) cleanupOldRotations() {}
+
+// A record whose append failed stays pending, survives a restart in the
+// checkpoint, and is appended exactly once by the next run, while the window
+// carries on from past it.
+func TestPendingRecordSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+	outPath := filepath.Join(dir, "vm-state.usage")
+
+	failing := &failingWriter{next: newOutputWriter(outPath, 0, 0, &stats{})}
+	first := startRig(t, dir, attributed(), failing)
+	end := appendEvent(t, events, t0, "running")
+	first.waitForOffset(t, end)
+	first.svc.proc.flushDue(t0.Add(5 * time.Minute))
+	if n := first.svc.proc.pendingRecords(); n != 1 {
+		t.Fatalf("pending records after a failed append = %d, want 1", n)
+	}
+	first.stop()
+
+	second := startRig(t, dir, attributed(), nil)
+	second.waitForOffset(t, end)
+	if n := second.svc.proc.pendingRecords(); n != 0 {
+		t.Fatalf("the restored pending record was not appended; %d pending", n)
+	}
+	second.svc.proc.flushDue(t0.Add(10 * time.Minute))
+
+	recs := readRecords(t, outPath)
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d: %+v", len(recs), recs)
+	}
+	if recs[0].ID != windowID(restartUUID, t0, t0.Add(5*time.Minute)) ||
+		recs[1].ID != windowID(restartUUID, t0.Add(5*time.Minute), t0.Add(10*time.Minute)) {
+		t.Errorf("records do not tile the running time: %+v", recs)
+	}
+}
+
+// An append that fails is retried by the next flush, without a restart.
+func TestFailedAppendRetriedByNextFlush(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+	outPath := filepath.Join(dir, "vm-state.usage")
+
+	failing := &failingWriter{next: newOutputWriter(outPath, 0, 0, &stats{})}
+	rig := startRig(t, dir, attributed(), failing)
+	end := appendEvent(t, events, t0, "running")
+	rig.waitForOffset(t, end)
+	rig.svc.proc.flushDue(t0.Add(5 * time.Minute))
+
+	failing.ok = true
+	// Not yet due for a new record; the flush only retries the pending one.
+	rig.svc.proc.flushDue(t0.Add(6 * time.Minute))
+	recs := readRecords(t, outPath)
+	if len(recs) != 1 || recs[0].ID != windowID(restartUUID, t0, t0.Add(5*time.Minute)) {
+		t.Fatalf("retried record = %+v, want the one 5m record", recs)
+	}
+}
+
+// When the checkpoint cannot be saved, records are held back rather than
+// appended: a restart from the older checkpoint would otherwise bill the same
+// span again under a different id.
+func TestCheckpointSaveFailureHoldsRecordsBack(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "vm-state.usage")
+	st := &stats{}
+	store := newCheckpointStore(filepath.Join(dir, "missing", "vm-state.events"))
+	p := newProcessor(attributed(), newOutputWriter(outPath, 0, 0, st), store, st, false, 5*time.Minute)
+
+	p.HandleEvent(stateChange{Timestamp: t0.Format(time.RFC3339Nano), Data: map[string]any{"vm": restartUUID, "new": "running"}}, position{})
+	p.flushDue(t0.Add(5 * time.Minute))
+	if _, err := os.Stat(outPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a record was appended although its checkpoint was not saved (stat err=%v)", err)
+	}
+	if st.checkpointErrors.Load() == 0 || p.pendingRecords() != 1 {
+		t.Fatalf("checkpoint_errors=%d pending=%d, want >0 and 1", st.checkpointErrors.Load(), p.pendingRecords())
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, "missing"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p.flushDue(t0.Add(6 * time.Minute))
+	if recs := readRecords(t, outPath); len(recs) != 1 {
+		t.Fatalf("held-back record not appended once the save worked: %+v", recs)
+	}
+}
+
+// Before the checkpoint existed, the tailer kept only a plain offset file.
+// The first run of this version starts there, with no open windows, exactly
+// as every restart used to.
+func TestRestoreFallsBackToLegacyOffset(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+	if err := os.WriteFile(events+".offset", []byte("42"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &stats{}
+	store := newCheckpointStore(events)
+	svc := &Service{cfg: Config{EventsPath: events}, store: store, stats: st,
+		proc: newProcessor(attributed(), newOutputWriter(filepath.Join(dir, "out"), 0, 0, st), store, st, false, time.Minute)}
+	if got := svc.restore(); got.Offset != 42 {
+		t.Errorf("restore() = %d, want the legacy offset 42", got)
+	}
+}
+
+// Every save also writes the legacy offset file, so rolling back to a
+// version that reads only that file does not replay the whole events file.
+func TestSaveKeepsLegacyOffsetCurrent(t *testing.T) {
+	events := filepath.Join(t.TempDir(), "vm-state.events")
+	store := newCheckpointStore(events)
+	if err := store.save(checkpoint{Events: position{Offset: 1234}}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(events + ".offset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := strconv.Atoi(string(b)); n != 1234 {
+		t.Errorf("legacy offset = %q, want 1234", b)
+	}
+}
+
+func TestResumeDropsWindowsItCannotTrust(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+	if err := os.WriteFile(events, make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other")
+	if err := os.WriteFile(other, make([]byte, 500), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := os.Stat(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	saved := checkpoint{
+		BootID:  "boot-a",
+		Events:  positionIn(fi, 80),
+		Windows: []savedWindow{{UUID: restartUUID, RunningSince: t0, ReportedUntil: t0}},
+		Pending: []pendingRecord{{Record: record{ID: "x"}, Cause: "flush"}},
+	}
+	cases := []struct {
+		name       string
+		bootID     string
+		events     os.FileInfo
+		offset     int64
+		wantReason string
+	}{
+		{"same boot and file", "boot-a", fi, 80, ""},
+		{"no boot id to compare", "", fi, 80, ""},
+		{"node rebooted", "boot-b", fi, 80, "node_rebooted"},
+		{"events file missing", "boot-a", nil, 0, "events_file_missing"},
+		{"events file replaced", "boot-a", replaced, 0, "events_file_replaced"},
+		{"events file truncated", "boot-a", truncatedInfo{fi, 50}, 0, "events_file_truncated"},
+		{"rebooted and replaced", "boot-b", replaced, 0, "node_rebooted,events_file_replaced"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, reason := resume(saved, c.bootID, c.events)
+			if reason != c.wantReason {
+				t.Errorf("reason = %q, want %q", reason, c.wantReason)
+			}
+			if wantWindows := c.wantReason == ""; (len(got.Windows) == 1) != wantWindows {
+				t.Errorf("windows kept = %d, want kept=%t", len(got.Windows), wantWindows)
+			}
+			if got.Events.Offset != c.offset {
+				t.Errorf("resume offset = %d, want %d", got.Events.Offset, c.offset)
+			}
+			if len(got.Pending) != 1 {
+				t.Errorf("pending records must always survive; got %d", len(got.Pending))
+			}
+		})
+	}
+}
+
+// truncatedInfo is fi with a smaller size, as if the file were truncated in
+// place.
+type truncatedInfo struct {
+	os.FileInfo
+	size int64
+}
+
+func (t truncatedInfo) Size() int64 { return t.size }

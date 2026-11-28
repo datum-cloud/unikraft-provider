@@ -48,17 +48,22 @@ func newOutputWriter(path string, rotateSizeBytes int64, rotateMaxAge time.Durat
 	return &outputWriter{path: path, rotateSizeBytes: rotateSizeBytes, rotateMaxAge: rotateMaxAge, stats: stats}
 }
 
-func (w *outputWriter) append(rec record) error {
+// append writes recs as one JSON line each, in a single write.
+func (w *outputWriter) append(recs ...record) error {
+	var buf []byte
+	for _, rec := range recs {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		buf = append(append(buf, b...), '\n')
+	}
 	f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	b, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	if _, err := f.Write(buf); err != nil {
 		return err
 	}
 	return f.Sync()

@@ -9,6 +9,8 @@ import (
 	"flag"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"go.datum.net/unikraft-provider/internal/stateprojector"
@@ -49,7 +51,12 @@ func main() {
 	hostname, _ := os.Hostname()
 	svc.LogBoot(hostname)
 
-	if err := svc.Run(context.Background()); err != nil {
+	// SIGTERM ends Run cleanly: the last checkpoint is on disk and the lock
+	// is released before the process exits.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	if err := svc.Run(ctx); err != nil {
 		log.Fatalf("run fatal=%v", err)
 	}
+	log.Printf("shutdown done")
 }

@@ -12,10 +12,12 @@
 //
 // Files are split by responsibility: namespace_index.go and pod_index.go
 // build the attribution index off a Kubernetes watch (watch.go); window.go
-// and processor.go turn events into windowed records; writer.go appends
-// them and owns rotation; file_source.go tails ukpd's file-type log sink
-// for events. It sits behind two interfaces (eventSource, which this file
-// declares, and eventHandler, which file_source.go declares) — a different
+// and processor.go turn events into windowed records; checkpoint.go keeps
+// that state across restarts and lock.go keeps a second projector out;
+// writer.go appends records and owns rotation; file_source.go tails ukpd's
+// file-type log sink for events. It sits behind two interfaces (eventSource,
+// which this file declares, and eventHandler, which file_source.go
+// declares) — a different
 // transport is a second implementation of eventSource, a change to this
 // file's wiring in New only, nothing in processor.go.
 package stateprojector
@@ -35,11 +37,12 @@ import (
 )
 
 // eventSource drives an eventHandler with decoded events until ctx is done,
-// owning any setup its transport needs. Satisfied by *fileSource; kept as an
+// owning any setup its transport needs. It starts at from, the position the
+// handler's restored state reaches. Satisfied by *fileSource; kept as an
 // interface so a different transport is a drop-in second implementation,
 // changing only which constructor New calls below.
 type eventSource interface {
-	Run(ctx context.Context) error
+	Run(ctx context.Context, from position) error
 }
 
 // Config holds every user-facing setting; cmd/state-projector/main.go owns
@@ -64,7 +67,9 @@ type Service struct {
 	namespaces *namespaceIndex
 	pods       *podIndex
 	proc       *processor
+	store      *checkpointStore
 	source     eventSource
+	lockPath   string
 	stats      *stats
 }
 
@@ -83,7 +88,8 @@ func New(cfg Config) (*Service, error) {
 	namespaces := newNamespaceIndex()
 	pods := newPodIndex(namespaces, st, cfg.Debug)
 	out := newOutputWriter(cfg.OutputPath, cfg.RotateSizeBytes, cfg.RotateMaxAge, st)
-	proc := newProcessor(pods, out, st, cfg.Debug, cfg.FlushInterval)
+	store := newCheckpointStore(cfg.EventsPath)
+	proc := newProcessor(pods, out, store, st, cfg.Debug, cfg.FlushInterval)
 	source := newFileSource(cfg.EventsPath, proc, st)
 
 	return &Service{
@@ -92,7 +98,9 @@ func New(cfg Config) (*Service, error) {
 		namespaces: namespaces,
 		pods:       pods,
 		proc:       proc,
+		store:      store,
 		source:     source,
+		lockPath:   cfg.EventsPath + ".lock",
 		stats:      st,
 	}, nil
 }
@@ -104,25 +112,80 @@ func k8sClientConfig(kubeconfig string) (*rest.Config, error) {
 	return rest.InClusterConfig()
 }
 
-// Run starts the attribution watch, the periodic flush loop, the stats
-// heartbeat, and finally blocks running the event source (the events-file
-// tailer) until ctx is done or it fails. The event source owns its own
-// transport-specific setup.
+// Run starts the attribution watch, waits for the node's state-projector
+// lock, restores the checkpoint, then starts the periodic flush loop and the
+// stats heartbeat, and finally blocks running the event source (the
+// events-file tailer) until ctx is done or it fails. It releases the lock
+// only after the flush loop has stopped, so a successor never loads a
+// checkpoint this run is still writing.
 func (s *Service) Run(ctx context.Context) error {
 	defer runtime.HandleCrash()
 
 	if err := os.MkdirAll(filepath.Dir(s.cfg.OutputPath), 0o755); err != nil {
 		return fmt.Errorf("mkdir output dir: %w", err)
 	}
+	if err := os.MkdirAll(filepath.Dir(s.cfg.EventsPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir events dir: %w", err)
+	}
 
+	// Started before the lock wait, so attribution is ready sooner.
 	go watchCluster(ctx, s.clientset, s.pods, s.namespaces)
-	go s.proc.periodicFlush(ctx)
+
+	unlock, err := acquireLock(ctx, s.lockPath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	defer unlock()
+
+	from := s.restore()
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	flushDone := make(chan struct{})
+	go func() {
+		defer close(flushDone)
+		s.proc.periodicFlush(ctx)
+	}()
 	go logHeartbeat(ctx, s.stats, statsSource{
 		indexedInstances: s.pods.len,
 		openWindows:      s.proc.openWindows,
+		pendingRecords:   s.proc.pendingRecords,
 	}, s.cfg.StatsInterval)
 
-	return s.source.Run(ctx)
+	err = s.source.Run(ctx, from)
+	cancel()
+	<-flushDone
+	return err
+}
+
+// restore loads the checkpoint into the processor and returns the
+// events-file position to resume reading at. With no usable checkpoint it
+// falls back to the offset file earlier versions wrote, with no open
+// windows, which is how every restart behaved before the checkpoint existed.
+func (s *Service) restore() position {
+	cp, found, err := s.store.load()
+	if err != nil {
+		log.Printf("checkpoint ALERT=unreadable path=%s err=%v (starting without open windows)", s.store.path, err)
+	}
+	if !found {
+		offset := s.store.legacyOffset()
+		log.Printf("checkpoint none path=%s legacy_offset=%d (starting without open windows)", s.store.path, offset)
+		return position{Offset: offset}
+	}
+	var events os.FileInfo
+	if fi, err := os.Stat(s.cfg.EventsPath); err == nil {
+		events = fi
+	}
+	kept, reason := resume(cp, s.store.bootID, events)
+	if reason != "" && len(cp.Windows) > 0 {
+		log.Printf("window ALERT=restore_discarded reason=%s windows=%d "+
+			"(their instances are billed again from their next running event)", reason, len(cp.Windows))
+	}
+	s.proc.restore(kept)
+	return kept.Events
 }
 
 // LogBoot logs the resolved configuration before anything can fail: a

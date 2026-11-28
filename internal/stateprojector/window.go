@@ -51,6 +51,12 @@ func (s *windowStore) getOrOpen(uuid string, at time.Time) (*window, bool) {
 	return w, true
 }
 
+// put stores w, replacing any window for the same uuid. Caller must hold
+// the lock.
+func (s *windowStore) put(w *window) {
+	s.windows[w.uuid] = w
+}
+
 // get requires the lock held.
 func (s *windowStore) get(uuid string) (*window, bool) {
 	w, ok := s.windows[uuid]

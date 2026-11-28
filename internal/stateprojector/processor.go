@@ -7,6 +7,7 @@ package stateprojector
 import (
 	"context"
 	"log"
+	"sort"
 	"time"
 )
 
@@ -43,7 +44,7 @@ type resolver interface {
 // recordWriter appends usage records and owns output-file rotation.
 // Satisfied by *outputWriter.
 type recordWriter interface {
-	append(rec record) error
+	append(recs ...record) error
 	rotateIfNeeded()
 	cleanupOldRotations()
 }
@@ -51,20 +52,30 @@ type recordWriter interface {
 // processor turns vm.state_change events into windowed, attributed usage
 // records. It implements eventHandler, so any eventSource (socket today, a
 // tailed file later) can drive it without either side depending on the other.
+//
+// Its state survives a restart through a checkpoint (checkpoint.go): every
+// change is saved there before the records it produces are appended, so a
+// restarted projector carries on as if it had never stopped.
 type processor struct {
 	windows  *windowStore
 	resolve  resolver
 	out      recordWriter
+	store    *checkpointStore // nil keeps no checkpoint
 	stats    *stats
 	debug    bool
 	interval time.Duration
+
+	// Guarded by the windows lock, like the windows themselves.
+	pos     position        // how far into the events file the windows reach
+	pending []pendingRecord // accounted for, not yet appended
 }
 
-func newProcessor(resolve resolver, out recordWriter, stats *stats, debug bool, flushInterval time.Duration) *processor {
+func newProcessor(resolve resolver, out recordWriter, store *checkpointStore, stats *stats, debug bool, flushInterval time.Duration) *processor {
 	return &processor{
 		windows:  newWindowStore(),
 		resolve:  resolve,
 		out:      out,
+		store:    store,
 		stats:    stats,
 		debug:    debug,
 		interval: flushInterval,
@@ -83,8 +94,21 @@ func (p *processor) openWindows() int {
 	return p.windows.len()
 }
 
-// HandleEvent implements eventHandler.
-func (p *processor) HandleEvent(ev stateChange) {
+func (p *processor) pendingRecords() int {
+	p.windows.Lock()
+	defer p.windows.Unlock()
+	return len(p.pending)
+}
+
+// HandleEvent implements eventHandler. at is the events-file position just
+// past this event, recorded with the state the event produces, so a
+// checkpoint taken at any moment pairs the windows with exactly the events
+// they include.
+func (p *processor) HandleEvent(ev stateChange, at position) {
+	p.windows.Lock()
+	defer p.windows.Unlock()
+	p.pos = at
+
 	if ev.Type != "" && ev.Type != "vm.state_change" {
 		p.stats.eventsWrongTyp.Add(1)
 		p.debugf("event ignored reason=wrong_type type=%q", ev.Type)
@@ -111,9 +135,6 @@ func (p *processor) HandleEvent(ev stateChange) {
 		return
 	}
 	enteredOn := newState == onState
-
-	p.windows.Lock()
-	defer p.windows.Unlock()
 
 	if enteredOn {
 		w, created := p.windows.getOrOpen(uuid, ts)
@@ -154,8 +175,18 @@ func (p *processor) HandleEvent(ev stateChange) {
 		uuid, oldState, newState, w.runningSince.Format(time.RFC3339), ts.Sub(w.runningSince).Seconds(), w.records, p.windows.len())
 }
 
+// Commit implements eventHandler: every event before at has been handled,
+// so the state is saved with that position and the records it produced are
+// appended.
+func (p *processor) Commit(at position) {
+	p.windows.Lock()
+	defer p.windows.Unlock()
+	p.pos = at
+	p.persistLocked()
+}
+
 // periodicFlush incrementally reports open running windows so a long-running
-// instance bills continuously and a crash loses at most one flush interval.
+// instance bills continuously.
 //
 // Time bases: a window's start comes from the event's own timestamp, while
 // the flush end comes from wall clock. These normally agree (ukpd shares
@@ -170,30 +201,38 @@ func (p *processor) periodicFlush(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			now := time.Now().UTC()
-			p.windows.Lock()
-			var flushed, skipped int
-			threshold := flushSkipThreshold(p.interval)
-			for _, w := range p.windows.all() {
-				if now.Sub(w.reportedUntil) < threshold {
-					skipped++
-					continue
-				}
-				p.emitWindow(w, now, "flush")
-				flushed++
-			}
-			open := p.windows.len()
-			p.windows.Unlock()
-			if open > 0 {
-				p.debugf("window flush_cycle open=%d flushed=%d skipped=%d", open, flushed, skipped)
-			}
+			p.flushDue(time.Now().UTC())
 			p.out.cleanupOldRotations()
 		}
 	}
 }
 
-// emitWindow writes a windowed usage record covering [w.reportedUntil, end]
-// and advances the watermark. Caller holds the windows lock.
+// flushDue reports every window that has gone a flush interval without a
+// record, up to now, and retries records an earlier append failed to write.
+func (p *processor) flushDue(now time.Time) {
+	p.windows.Lock()
+	defer p.windows.Unlock()
+	var flushed, skipped int
+	threshold := flushSkipThreshold(p.interval)
+	for _, w := range p.windows.all() {
+		if now.Sub(w.reportedUntil) < threshold {
+			skipped++
+			continue
+		}
+		p.emitWindow(w, now, "flush")
+		flushed++
+	}
+	if flushed > 0 || len(p.pending) > 0 {
+		p.persistLocked()
+	}
+	if open := p.windows.len(); open > 0 {
+		p.debugf("window flush_cycle open=%d flushed=%d skipped=%d", open, flushed, skipped)
+	}
+}
+
+// emitWindow accounts a windowed usage record covering [w.reportedUntil, end]
+// and advances the watermark. The record waits in p.pending until
+// persistLocked appends it. Caller holds the windows lock.
 func (p *processor) emitWindow(w *window, end time.Time, cause string) {
 	if end.Before(w.reportedUntil) {
 		// The watermark is already past this event's time: a wall-clock
@@ -210,20 +249,108 @@ func (p *processor) emitWindow(w *window, end time.Time, cause string) {
 		return
 	}
 	rec := p.recordFor(w, end)
-	if err := p.out.append(rec); err != nil {
-		// The window is not advanced, so the next flush retries this span.
-		p.stats.writeErrors.Add(1)
-		log.Printf("record write_error uuid=%s cause=%s err=%v", w.uuid, cause, err)
-		return
-	}
+	p.pending = append(p.pending, pendingRecord{Record: rec, Cause: cause})
 	w.reportedUntil = end
 	w.records++
-	p.stats.recordsWritten.Add(1)
-	// The emitted record is the billing artifact, so log it in full: this
-	// is the line to compare against what Vector shipped.
-	log.Printf("record written cause=%s id=%s uuid=%s project=%s instance=%s vcpu_milli=%d memory_bytes=%d start=%s end=%s duration_s=%.1f",
-		cause, rec.ID, rec.UUID, rec.Project, rec.Instance, rec.VcpuMilli, rec.MemoryBytes, rec.Start, rec.End, rec.DurationS)
+}
+
+// persistLocked saves the checkpoint and then appends the pending records.
+// The checkpoint goes first. If the process dies between the two steps, the
+// next run appends the same records again with the same ids, which the
+// billing gateway deduplicates. Appending first would instead let a restart
+// bill the same span again under a different id. When the checkpoint cannot
+// be saved, the records wait in memory and are retried with the next commit
+// or flush; a restart in the meantime recomputes them from the last saved
+// checkpoint, so nothing is lost or billed twice. Caller holds the windows
+// lock.
+func (p *processor) persistLocked() {
+	if !p.saveLocked() {
+		return
+	}
+	if len(p.pending) == 0 {
+		return
+	}
+	recs := make([]record, len(p.pending))
+	for i, pr := range p.pending {
+		recs[i] = pr.Record
+	}
+	if err := p.out.append(recs...); err != nil {
+		// Kept in p.pending and in the checkpoint, so the next commit or
+		// flush retries them. A partly written batch is appended again in
+		// full; the gateway drops the repeated ids.
+		p.stats.writeErrors.Add(1)
+		log.Printf("record write_error records=%d err=%v (retried with the next commit or flush)", len(recs), err)
+		return
+	}
+	for _, pr := range p.pending {
+		rec := pr.Record
+		p.stats.recordsWritten.Add(1)
+		// The emitted record is the billing artifact, so log it in full:
+		// this is the line to compare against what Vector shipped.
+		log.Printf("record written cause=%s id=%s uuid=%s project=%s instance=%s vcpu_milli=%d memory_bytes=%d start=%s end=%s duration_s=%.1f",
+			pr.Cause, rec.ID, rec.UUID, rec.Project, rec.Instance, rec.VcpuMilli, rec.MemoryBytes, rec.Start, rec.End, rec.DurationS)
+	}
+	p.pending = nil
+	// If this save fails, the checkpoint on disk still lists the records
+	// just written, and a restart appends them once more under the same ids.
+	p.saveLocked()
 	p.out.rotateIfNeeded()
+}
+
+// saveLocked writes the checkpoint, reporting whether it succeeded or there
+// is no store. Caller holds the windows lock.
+func (p *processor) saveLocked() bool {
+	if p.store == nil {
+		return true
+	}
+	if err := p.store.save(p.snapshotLocked()); err != nil {
+		p.stats.checkpointErrors.Add(1)
+		log.Printf("checkpoint ALERT=save_error path=%s pending=%d err=%v (records are held back until a save succeeds)",
+			p.store.path, len(p.pending), err)
+		return false
+	}
+	return true
+}
+
+// snapshotLocked captures the state the checkpoint stores. Caller holds the
+// windows lock.
+func (p *processor) snapshotLocked() checkpoint {
+	cp := checkpoint{Events: p.pos, Pending: p.pending}
+	for _, w := range p.windows.all() {
+		sw := savedWindow{UUID: w.uuid, RunningSince: w.runningSince, ReportedUntil: w.reportedUntil}
+		if w.resolved != nil {
+			sw.Attribution = &savedInfo{
+				Project:     w.resolved.project,
+				Instance:    w.resolved.instance,
+				VcpuMilli:   w.resolved.vcpuMilli,
+				MemoryBytes: w.resolved.memoryBytes,
+			}
+		}
+		cp.Windows = append(cp.Windows, sw)
+	}
+	sort.Slice(cp.Windows, func(i, j int) bool { return cp.Windows[i].UUID < cp.Windows[j].UUID })
+	return cp
+}
+
+// restore loads the state of a checkpoint that resume has vetted, then
+// appends any records the previous run accounted for but may not have
+// written.
+func (p *processor) restore(cp checkpoint) {
+	p.windows.Lock()
+	defer p.windows.Unlock()
+	for _, sw := range cp.Windows {
+		w := &window{uuid: sw.UUID, runningSince: sw.RunningSince, reportedUntil: sw.ReportedUntil}
+		if a := sw.Attribution; a != nil {
+			w.resolved = &info{project: a.Project, instance: a.Instance, vcpuMilli: a.VcpuMilli, memoryBytes: a.MemoryBytes}
+		}
+		p.windows.put(w)
+	}
+	p.pos = cp.Events
+	p.pending = append([]pendingRecord(nil), cp.Pending...)
+	log.Printf("checkpoint restored windows=%d pending=%d offset=%d", len(cp.Windows), len(cp.Pending), cp.Events.Offset)
+	if len(p.pending) > 0 {
+		p.persistLocked()
+	}
 }
 
 // resolveWindow attempts to resolve a window's attribution once, caching the

@@ -33,33 +33,43 @@ func newTestProcessor(t *testing.T, uuid string, vcpuMilli, memBytes int64) (*pr
 	}}
 	st := &stats{}
 	w := newOutputWriter(out, 0, 0, st)
-	p := newProcessor(resolver, w, st, false, 5*time.Minute)
+	p := newProcessor(resolver, w, nil, st, false, 5*time.Minute)
 	return p, out
 }
 
-func (p *processor) window(uuid string) *window {
+// handle feeds one event and commits it, as the file source does at the end
+// of each read.
+func (p *processor) handle(ev stateChange) {
+	p.HandleEvent(ev, position{})
+	p.Commit(position{})
+}
+
+// emitAt reports uuid's window up to end and appends the record, as a
+// periodic flush does.
+func (p *processor) emitAt(uuid string, end time.Time) {
 	p.windows.Lock()
 	defer p.windows.Unlock()
 	w, _ := p.windows.get(uuid)
-	return w
+	p.emitWindow(w, end, "flush")
+	p.persistLocked()
 }
 
 func TestWindowOnOffSingleRecord(t *testing.T) {
 	const uuid = "51020cdc-eee4-440a-8b0b-57c4690ae3d0"
 	p, out := newTestProcessor(t, uuid, 1000, 2*1024*1024*1024)
 
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:01:40Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:01:40Z", Type: "vm.state_change",
 		Data: map[string]any{"uuid": uuid, "prev": "starting", "new": "running"}})
 	if p.openWindows() != 1 {
 		t.Fatalf("expected one open window after on, got %d", p.openWindows())
 	}
 	// re-entering running is a no-op (idempotent)
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:01:50Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:01:50Z", Type: "vm.state_change",
 		Data: map[string]any{"uuid": uuid, "prev": "running", "new": "running"}})
 	if p.openWindows() != 1 {
 		t.Fatalf("running->running must not restart window")
 	}
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:02:40Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:02:40Z", Type: "vm.state_change",
 		Data: map[string]any{"uuid": uuid, "prev": "running", "new": "standby"}})
 	if p.openWindows() != 0 {
 		t.Fatalf("window should be closed on standby, got %d open", p.openWindows())
@@ -93,13 +103,13 @@ func TestVendorPayloadDrivesWindowing(t *testing.T) {
 	const uuid = "dda7fe99-387a-4d81-80f2-35e2b51ee5c5"
 	p, out := newTestProcessor(t, uuid, 2000, 1024*1024*1024)
 
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:01:40Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:01:40Z", Type: "vm.state_change",
 		Data: map[string]any{"vm": uuid, "prev": "starting", "new": "running"}})
 	if p.openWindows() != 1 {
 		t.Fatalf("vendor running event did not open a window; got %d open", p.openWindows())
 	}
 
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:02:40Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:02:40Z", Type: "vm.state_change",
 		Data: map[string]any{"vm": uuid, "prev": "running", "new": "stopping"}})
 	if p.openWindows() != 0 {
 		t.Fatalf("vendor stopping event did not close the window; got %d open", p.openWindows())
@@ -124,9 +134,9 @@ func TestWindowClosesWithoutOldState(t *testing.T) {
 	const uuid = "81020cdc-eee4-440a-8b0b-57c4690ae3d0"
 	p, out := newTestProcessor(t, uuid, 1000, 1024)
 
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:00:10Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:00:10Z", Type: "vm.state_change",
 		Data: map[string]any{"vm": uuid, "new": "running"}})
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:00:40Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:00:40Z", Type: "vm.state_change",
 		Data: map[string]any{"vm": uuid, "new": "stopped"}})
 
 	if p.openWindows() != 0 {
@@ -144,9 +154,9 @@ func TestUnknownStateLeavesWindowOpen(t *testing.T) {
 	const uuid = "91020cdc-eee4-440a-8b0b-57c4690ae3d0"
 	p, _ := newTestProcessor(t, uuid, 1000, 1024)
 
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:00:10Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:00:10Z", Type: "vm.state_change",
 		Data: map[string]any{"vm": uuid, "new": "running"}})
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:00:40Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:00:40Z", Type: "vm.state_change",
 		Data: map[string]any{"vm": uuid, "some_unknown_key": "stopped"}})
 
 	if p.openWindows() != 1 {
@@ -158,13 +168,13 @@ func TestIncrementalFlushAndDeterministicID(t *testing.T) {
 	const uuid = "61020cdc-eee4-440a-8b0b-57c4690ae3d0"
 	p, out := newTestProcessor(t, uuid, 2000, 1024*1024*1024)
 
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:10:00Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:10:00Z", Type: "vm.state_change",
 		Data: map[string]any{"uuid": uuid, "new": "running"}})
 
 	// Window opened at 600s (00:10:00). The first flush at 600 is a no-op;
 	// each later flush covers the elapsed since the last watermark.
-	p.emitWindow(p.window(uuid), time.Unix(1200, 0).UTC(), "flush")
-	p.emitWindow(p.window(uuid), time.Unix(1800, 0).UTC(), "flush")
+	p.emitAt(uuid, time.Unix(1200, 0).UTC())
+	p.emitAt(uuid, time.Unix(1800, 0).UTC())
 
 	recs := readRecords(t, out)
 	if len(recs) != 2 {
@@ -191,11 +201,11 @@ func TestUnresolvedAttribution(t *testing.T) {
 	st := &stats{}
 	// No pod indexed for this uuid -> attribution falls back to "-" but the
 	// window is still emitted (fail toward not-dropping).
-	p := newProcessor(&fakeResolver{infos: map[string]*info{}}, newOutputWriter(out, 0, 0, st), st, false, 5*time.Minute)
+	p := newProcessor(&fakeResolver{infos: map[string]*info{}}, newOutputWriter(out, 0, 0, st), nil, st, false, 5*time.Minute)
 
-	p.HandleEvent(stateChange{Timestamp: "1970-01-01T00:00:10Z", Type: "vm.state_change",
+	p.handle(stateChange{Timestamp: "1970-01-01T00:00:10Z", Type: "vm.state_change",
 		Data: map[string]any{"uuid": uuid, "new": "running"}})
-	p.emitWindow(p.window(uuid), time.Unix(40, 0).UTC(), "flush")
+	p.emitAt(uuid, time.Unix(40, 0).UTC())
 	recs := readRecords(t, out)
 	if len(recs) != 1 {
 		t.Fatalf("expected 1 record even when unresolved, got %d", len(recs))
