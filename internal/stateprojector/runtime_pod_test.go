@@ -11,7 +11,7 @@ import (
 
 func runtimePodOn(uid, node string, startedAt time.Time) *corev1.Pod {
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Labels: map[string]string{runtimePodLabel: runtimePodValue}},
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Namespace: runtimeNamespace, Labels: map[string]string{runtimePodLabel: runtimePodValue}},
 		Spec:       corev1.PodSpec{NodeName: node},
 	}
 	if !startedAt.IsZero() {
@@ -23,65 +23,58 @@ func runtimePodOn(uid, node string, startedAt time.Time) *corev1.Pod {
 	return pod
 }
 
-func TestRuntimeTrackerKnowsUkpdStartOnlyWhenSettled(t *testing.T) {
+func TestRuntimeTrackerState(t *testing.T) {
 	started := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	check := func(r *runtimeTracker, wantStatus runtimeStatus, wantStarted time.Time) {
+		t.Helper()
+		status, got := r.state()
+		if status != wantStatus || !got.Equal(wantStarted) {
+			t.Errorf("state() = %s %s, want %s %s", status, got, wantStatus, wantStarted)
+		}
+	}
 
 	r := newRuntimeTracker("node-1")
 	r.upsert(runtimePodOn("a", "node-1", started))
-	if _, ok := r.ukpdStartedAt(); ok {
-		t.Error("known before the pod watch synced")
-	}
+	check(r, runtimeUnknown, time.Time{}) // the pod watch has not synced
 	r.markSynced()
-	if got, ok := r.ukpdStartedAt(); !ok || !got.Equal(started) {
-		t.Errorf("ukpdStartedAt() = %s, %t; want %s, true", got, ok, started)
-	}
+	check(r, runtimeUp, started)
 
-	// Pods on other nodes and other pods on this node do not count.
+	// Pods on other nodes, in other namespaces or with other labels do not count.
 	r.upsert(runtimePodOn("b", "node-2", started.Add(time.Hour)))
-	other := runtimePodOn("c", "node-1", started.Add(time.Hour))
+	elsewhere := runtimePodOn("c", "node-1", started.Add(time.Hour))
+	elsewhere.Namespace = "default"
+	r.upsert(elsewhere)
+	other := runtimePodOn("d", "node-1", started.Add(time.Hour))
 	other.Labels = map[string]string{"app": "something-else"}
 	r.upsert(other)
-	if got, ok := r.ukpdStartedAt(); !ok || !got.Equal(started) {
-		t.Errorf("unrelated pods changed the answer: %s, %t", got, ok)
-	}
+	check(r, runtimeUp, started)
 
-	// A replacement in progress is not settled.
+	// A replacement: the old pod terminates, is gone, the new ukpd starts.
 	terminating := runtimePodOn("a", "node-1", started)
 	now := metav1.Now()
 	terminating.DeletionTimestamp = &now
 	r.upsert(terminating)
-	if _, ok := r.ukpdStartedAt(); ok {
-		t.Error("known while the runtime pod terminates")
-	}
+	check(r, runtimeDown, time.Time{})
+	r.upsert(runtimePodOn("e", "node-1", started.Add(2*time.Hour)))
+	check(r, runtimeDown, time.Time{}) // the old pod still terminates
 	r.delete(terminating)
-	r.upsert(runtimePodOn("d", "node-1", time.Time{}))
-	if _, ok := r.ukpdStartedAt(); ok {
-		t.Error("known before ukpd runs in the new pod")
-	}
-	r.upsert(runtimePodOn("d", "node-1", started.Add(2*time.Hour)))
-	if got, ok := r.ukpdStartedAt(); !ok || !got.Equal(started.Add(2*time.Hour)) {
-		t.Errorf("new pod's ukpd start = %s, %t", got, ok)
-	}
+	check(r, runtimeUp, started.Add(2*time.Hour))
+	r.delete(runtimePodOn("e", "node-1", time.Time{}))
+	check(r, runtimeDown, time.Time{}) // no pod at all
+	r.upsert(runtimePodOn("f", "node-1", time.Time{}))
+	check(r, runtimeDown, time.Time{}) // ukpd not running yet
+
+	// Two live pods cannot be told apart.
+	r.upsert(runtimePodOn("f", "node-1", started.Add(3*time.Hour)))
+	r.upsert(runtimePodOn("g", "node-1", started.Add(3*time.Hour)))
+	check(r, runtimeUnknown, time.Time{})
 }
 
 func TestRuntimeTrackerWithoutNodeNameKnowsNothing(t *testing.T) {
 	r := newRuntimeTracker("")
 	r.upsert(runtimePodOn("a", "node-1", time.Now()))
 	r.markSynced()
-	if _, ok := r.ukpdStartedAt(); ok {
-		t.Error("known without a node name")
-	}
-}
-
-// Two ukp-runtime pods on one node means a replacement is in progress, so
-// which ukpd the guests belong to is not settled.
-func TestRuntimeTrackerWithTwoPodsKnowsNothing(t *testing.T) {
-	started := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
-	r := newRuntimeTracker("node-1")
-	r.upsert(runtimePodOn("a", "node-1", started))
-	r.upsert(runtimePodOn("b", "node-1", started.Add(time.Hour)))
-	r.markSynced()
-	if _, ok := r.ukpdStartedAt(); ok {
-		t.Error("known with two ukp-runtime pods on the node")
+	if status, _ := r.state(); status != runtimeUnknown {
+		t.Errorf("state() = %s without a node name, want unknown", status)
 	}
 }

@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,7 +45,7 @@ type restartRig struct {
 func runningRuntime(startedAt time.Time) *runtimeTracker {
 	r := newRuntimeTracker("node-1")
 	r.upsert(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{UID: "rt-1", Labels: map[string]string{runtimePodLabel: runtimePodValue}},
+		ObjectMeta: metav1.ObjectMeta{UID: "rt-1", Namespace: runtimeNamespace, Labels: map[string]string{runtimePodLabel: runtimePodValue}},
 		Spec:       corev1.PodSpec{NodeName: "node-1"},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
 			Name:  runtimeContainer,
@@ -77,7 +79,7 @@ func startRigWith(t *testing.T, dir string, resolve resolver, out recordWriter, 
 	st := &stats{}
 	store := newCheckpointStore(eventsPath)
 	proc := newProcessor(resolve, out, store, st, false, 5*time.Minute)
-	proc.runtimeStart = runtime.ukpdStartedAt
+	proc.runtime = runtime.state
 	src := newTestFileSource(eventsPath, proc, st)
 	svc := &Service{cfg: Config{EventsPath: eventsPath, OutputPath: outPath, NodeName: "node-1"},
 		proc: proc, store: store, runtime: runtime, source: src, stats: st}
@@ -258,18 +260,22 @@ func TestRestartReadsOldRuntimeEventsFirst(t *testing.T) {
 	}
 }
 
-// settableRuntime lets a test change when ukpd last started.
+// settableRuntime lets a test change whether ukpd runs and when it started.
 type settableRuntime struct {
+	status  runtimeStatus
 	started time.Time
-	known   bool
 }
 
-func (r *settableRuntime) ukpdStartedAt() (time.Time, bool) { return r.started, r.known }
+func (r *settableRuntime) state() (runtimeStatus, time.Time) { return r.status, r.started }
+
+func (r *settableRuntime) restartAt(started time.Time) {
+	r.status, r.started = runtimeUp, started
+}
 
 func liveProcessor(t *testing.T, rt *settableRuntime) (*processor, string) {
 	t.Helper()
 	p, out := newTestProcessor(t, restartUUID, 1000, 1<<30)
-	p.runtimeStart = rt.ukpdStartedAt
+	p.runtime = rt.state
 	return p, out
 }
 
@@ -282,14 +288,14 @@ func running(uuid string, at time.Time) stateChange {
 // stops being billed. The outage is billed for neither.
 func TestLiveRuntimeRestart(t *testing.T) {
 	const other = "b2020cdc-eee4-440a-8b0b-57c4690ae3d0"
-	rt := &settableRuntime{started: t0.Add(-time.Hour), known: true}
+	rt := &settableRuntime{status: runtimeUp, started: t0.Add(-time.Hour)}
 	p, out := liveProcessor(t, rt)
 
 	p.handle(running(restartUUID, t0))
 	p.handle(running(other, t0))
 	p.flushDue(t0.Add(5 * time.Minute))
 
-	rt.started = t0.Add(7 * time.Minute) // ukpd restarts; the guests die
+	rt.restartAt(t0.Add(7 * time.Minute)) // ukpd restarts; the guests die
 	p.handle(running(restartUUID, t0.Add(7*time.Minute+20*time.Second)))
 	p.flushDue(t0.Add(15 * time.Minute))
 
@@ -317,14 +323,14 @@ func TestLiveRuntimeRestart(t *testing.T) {
 // restart. The window then spans the outage until the restart is known, and
 // starts over at that event.
 func TestLiveRuntimeRestartLearnedLate(t *testing.T) {
-	rt := &settableRuntime{started: t0.Add(-time.Hour), known: true}
+	rt := &settableRuntime{status: runtimeUp, started: t0.Add(-time.Hour)}
 	p, out := liveProcessor(t, rt)
 
 	p.handle(running(restartUUID, t0))
 	p.flushDue(t0.Add(5 * time.Minute))
 	p.handle(running(restartUUID, t0.Add(7*time.Minute+20*time.Second))) // restart not known yet
 
-	rt.started = t0.Add(7 * time.Minute)
+	rt.restartAt(t0.Add(7 * time.Minute))
 	p.flushDue(t0.Add(15 * time.Minute))
 
 	recs := readRecords(t, out)
@@ -333,14 +339,78 @@ func TestLiveRuntimeRestartLearnedLate(t *testing.T) {
 	}
 }
 
-// Until the start of ukpd is known, nothing is dropped.
-func TestUnknownRuntimeKeepsWindows(t *testing.T) {
+// When the projector cannot tell (no node name, say), it bills as before:
+// nothing is dropped and flushes go on.
+func TestUnknownRuntimeKeepsBilling(t *testing.T) {
 	rt := &settableRuntime{}
-	p, _ := liveProcessor(t, rt)
+	p, out := liveProcessor(t, rt)
 	p.handle(running(restartUUID, t0))
 	p.flushDue(t0.Add(5 * time.Minute))
+	if p.openWindows() != 1 || len(readRecords(t, out)) != 1 {
+		t.Fatal("an unknown runtime state stopped billing")
+	}
+}
+
+// While ukpd is down every guest is dead, so flushes must not bill the
+// outage; the windows wait until ukpd runs again and are settled then.
+func TestFlushWaitsWhileRuntimeDown(t *testing.T) {
+	const other = "c3020cdc-eee4-440a-8b0b-57c4690ae3d0"
+	rt := &settableRuntime{status: runtimeUp, started: t0.Add(-time.Hour)}
+	p, out := liveProcessor(t, rt)
+	p.handle(running(restartUUID, t0))
+	p.handle(running(other, t0))
+	p.flushDue(t0.Add(5 * time.Minute))
+
+	rt.status = runtimeDown // ukpd crashed, or its pod is being replaced
+	p.flushDue(t0.Add(10 * time.Minute))
+	p.flushDue(t0.Add(15 * time.Minute))
+
+	rt.restartAt(t0.Add(17 * time.Minute))
+	p.handle(running(restartUUID, t0.Add(17*time.Minute+20*time.Second)))
+	p.flushDue(t0.Add(25 * time.Minute))
+
+	var got []string
+	for _, r := range readRecords(t, out) {
+		got = append(got, r.ID)
+	}
+	want := []string{
+		windowID(restartUUID, t0, t0.Add(5*time.Minute)),
+		windowID(other, t0, t0.Add(5*time.Minute)),
+		windowID(restartUUID, t0.Add(17*time.Minute+20*time.Second), t0.Add(25*time.Minute)),
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("records = %v, want %v (no record may cover 5m to 17m20s)", got, want)
+	}
 	if p.openWindows() != 1 {
-		t.Fatal("a window was dropped while the start of ukpd was unknown")
+		t.Errorf("open windows = %d, want only the guest ukpd booted again", p.openWindows())
+	}
+}
+
+// A flush can bill past the new ukpd's running report before the restart is
+// known. The restarted window must continue from that record, not bill the
+// same seconds again.
+func TestLateRestartAfterFlushBillsNothingTwice(t *testing.T) {
+	rt := &settableRuntime{status: runtimeUp, started: t0.Add(-time.Hour)}
+	p, out := liveProcessor(t, rt)
+	p.handle(running(restartUUID, t0))
+	p.flushDue(t0.Add(5 * time.Minute))
+	p.handle(running(restartUUID, t0.Add(7*time.Minute+20*time.Second))) // restart not known yet
+	p.interval = time.Second                                              // let the next flush come early
+	p.flushDue(t0.Add(7*time.Minute + 40*time.Second))
+
+	rt.restartAt(t0.Add(7 * time.Minute))
+	p.flushDue(t0.Add(15 * time.Minute))
+
+	recs := readRecords(t, out)
+	for i := 1; i < len(recs); i++ {
+		if recs[i].Start < recs[i-1].End {
+			t.Errorf("record %d starts at %s, before the previous one ends at %s", i, recs[i].Start, recs[i-1].End)
+		}
+	}
+	if last := recs[len(recs)-1]; last.ID != windowID(restartUUID, t0.Add(7*time.Minute+40*time.Second), t0.Add(15*time.Minute)) {
+		t.Errorf("last record = %s..%s, want 7m40s..15m", last.Start, last.End)
 	}
 }
 
@@ -619,12 +689,12 @@ func TestFailedSaveLeavesOffsetFileBehind(t *testing.T) {
 // A new ukpd that reports a guest starting before running must not close
 // the dead guest's window at that event, which would bill the outage.
 func TestNewRuntimeStartingEventDoesNotBillOutage(t *testing.T) {
-	rt := &settableRuntime{started: t0.Add(-time.Hour), known: true}
+	rt := &settableRuntime{status: runtimeUp, started: t0.Add(-time.Hour)}
 	p, out := liveProcessor(t, rt)
 	p.handle(running(restartUUID, t0))
 	p.flushDue(t0.Add(5 * time.Minute))
 
-	rt.started = t0.Add(7 * time.Minute)
+	rt.restartAt(t0.Add(7 * time.Minute))
 	p.handle(stateChange{Timestamp: t0.Add(7*time.Minute + 5*time.Second).Format(time.RFC3339Nano),
 		Data: map[string]any{"vm": restartUUID, "new": "starting"}})
 

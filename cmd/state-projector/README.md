@@ -192,6 +192,13 @@ that began before ukpd last started belongs to a guest that died then:
 - otherwise the window is dropped, and the instance is billed again from its
   next `running` event.
 
+While ukpd is not running (no `ukp-runtime` pod on the node, one terminating,
+or its `ukpd` container not running), flushes wait and bill nothing, and
+`window ALERT=runtime_down` logs at each flush. A wrong `NODE_NAME` looks the
+same, so that alert on a healthy node means the projector cannot find its
+pod. With no `NODE_NAME`, or two live `ukp-runtime` pods on the node, the
+projector cannot tell and bills as it would without this check.
+
 The time between the window's last record and the guest's death is not
 billed, which is at most one flush interval. The projector settles these
 windows when it reads the first event from the new ukpd, or at the first
@@ -201,6 +208,11 @@ windows at their own time. `window ALERT=runtime_restarted dropped=…
 restarted=…` logs each time. This works the same while the projector runs and
 across its own restart, since the checkpoint keeps that time for every
 window.
+
+The kubelet reports the start of ukpd to the second, so an event in that
+second counts as the new ukpd's. If ukpd restarts within the second its last
+`running` event was written, that one guest's window is read as the new
+ukpd's and stays open until the guest's next event.
 
 #### Windows a restart cannot trust
 
@@ -294,11 +306,12 @@ The Vector side ships separately in `datum-infra`
   because a restart from the older checkpoint would bill their span again
   under a different id.
 - **ukpd restarts:** the guests' windows are settled as described in
-  "ukpd restarts" above. One race remains. If the new ukpd reports a guest
-  in a state other than `running` before the pod watch reports that ukpd
-  restarted, the window closes at that event and the outage is billed. The
-  kubelet usually reports the start within a couple of seconds, and ukpd
-  takes longer than that to boot its guests again.
+  "ukpd restarts" above. One race remains, when the `ukpd` container
+  restarts in place and the pod watch still shows the old one running for a
+  moment. An event or a flush in that moment bills the outage up to then. A
+  window the new ukpd reported running then continues from the end of that
+  record, so no time is billed twice. The kubelet usually reports the new
+  container within a couple of seconds.
 - **The events file itself has no built-in cap** (vendor-confirmed — see
   "How it works" above): if nothing ever rotates it, it grows unbounded on
   the same `ukp-run` hostPath `ukpd` depends on. Rotating it is an external,
@@ -362,6 +375,10 @@ These alerts are worth paging on, all about billing correctness:
 - `window ALERT=runtime_restarted … dropped=… restarted=…` — ukpd restarted and
   its guests died with it. Expected when the `ukp-runtime` pod is replaced;
   `dropped` counts guests ukpd has not brought back yet.
+- `window ALERT=runtime_down open_windows=…` — ukpd is not running on this
+  node, so billing waits. Expected for a minute or two while the
+  `ukp-runtime` pod is replaced. Longer means ukpd is crash-looping or the
+  projector's `NODE_NAME` is wrong.
 - `record ALERT=pending_backlog pending=…` — records have not been written for
   a long time and pile up in memory and in the checkpoint.
 - `checkpoint ALERT=save_error` — the checkpoint cannot be saved, so no
@@ -453,13 +470,14 @@ Tests live in `internal/stateprojector`, one file per source file. Notably:
 - `checkpoint_test.go`: a running instance billed across a restart with no
   gap or overlap and its attribution intact, a stop read after the restart
   closing the restored window, a ukpd restart while the projector runs and
-  while it is down (including one learned late, and the old ukpd's last
-  events read first), pending
+  while it is down (including one learned late, flushes waiting while ukpd is
+  down, and the old ukpd's last events read first), pending
   records surviving a restart and a failed append, records held back while
   the checkpoint cannot be saved, the fallback to the legacy offset file, and
   every case that drops restored windows,
-- `runtime_pod_test.go`: the ukpd start time known only once the pod watch
-  has synced and exactly one running `ukp-runtime` pod is on the node,
+- `runtime_pod_test.go`: whether ukpd is up, down or unknown through a pod
+  replacement, ignoring pods on other nodes, in other namespaces or with
+  other labels,
 - `lock_test.go`: a second projector waiting until the first releases the
   lock.
 

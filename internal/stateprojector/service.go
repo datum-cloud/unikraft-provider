@@ -101,7 +101,7 @@ func New(cfg Config) (*Service, error) {
 	proc := newProcessor(pods, out, store, st, cfg.Debug, cfg.FlushInterval)
 	source := newFileSource(cfg.EventsPath, proc, st)
 	runtime := newRuntimeTracker(cfg.NodeName)
-	proc.runtimeStart = runtime.ukpdStartedAt
+	proc.runtime = runtime.state
 
 	return &Service{
 		cfg:        cfg,

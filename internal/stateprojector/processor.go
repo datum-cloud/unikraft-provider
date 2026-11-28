@@ -69,9 +69,9 @@ type processor struct {
 	debug    bool
 	interval time.Duration
 
-	// runtimeStart reports when ukpd on this node last started, and false
-	// while that is not known. nil skips the ukpd restart check.
-	runtimeStart func() (time.Time, bool)
+	// runtime reports whether ukpd on this node runs and when it last
+	// started. nil skips the ukpd restart checks.
+	runtime func() (runtimeStatus, time.Time)
 
 	// Guarded by the windows lock, like the windows themselves.
 	pos     position        // how far into the events file the windows reach
@@ -146,7 +146,7 @@ func (p *processor) HandleEvent(ev stateChange, at position) {
 
 	// An event from the current ukpd means every event of an older one has
 	// been read, so the windows its guests left behind can be settled first.
-	if started, ok := p.runtimeStarted(); ok && !ts.Before(started) {
+	if status, started := p.runtimeState(); status == runtimeUp && !ts.Before(started) {
 		p.sweepRuntimeLocked(started)
 	}
 
@@ -230,14 +230,25 @@ func (p *processor) flushDue(now time.Time) {
 	p.windows.Lock()
 	defer p.windows.Unlock()
 	swept := false
+	status, started := p.runtimeState()
 	// The tailer reads a new line within its poll interval, so by now every
 	// event an older ukpd wrote before the current one started has been read.
-	if started, ok := p.runtimeStarted(); ok && now.Sub(started) >= runtimeSettle {
+	if status == runtimeUp && now.Sub(started) >= runtimeSettle {
 		swept = p.sweepRuntimeLocked(started)
 	}
 	var flushed, skipped int
 	threshold := flushSkipThreshold(p.interval)
+	if status == runtimeDown && p.windows.len() > 0 {
+		// Every guest died with ukpd. Billing the open windows up to now
+		// would bill the outage; they wait, and the sweep settles them once
+		// ukpd runs again. Loud, because a wrong node name looks the same.
+		log.Printf("window ALERT=runtime_down open_windows=%d (ukpd is not running on this node; flushes wait until it is)", p.windows.len())
+		skipped = p.windows.len()
+	}
 	for _, w := range p.windows.all() {
+		if status == runtimeDown {
+			break
+		}
 		if now.Sub(w.reportedUntil) < threshold {
 			skipped++
 			continue
@@ -258,11 +269,11 @@ func (p *processor) flushDue(now time.Time) {
 // interval, and past the second the kubelet rounds the start time to.
 const runtimeSettle = 5 * time.Second
 
-func (p *processor) runtimeStarted() (time.Time, bool) {
-	if p.runtimeStart == nil {
-		return time.Time{}, false
+func (p *processor) runtimeState() (runtimeStatus, time.Time) {
+	if p.runtime == nil {
+		return runtimeUnknown, time.Time{}
 	}
-	return p.runtimeStart()
+	return p.runtime()
 }
 
 // sweepRuntimeLocked settles the windows ukpd's last restart left behind.
@@ -271,14 +282,19 @@ func (p *processor) runtimeStarted() (time.Time, bool) {
 // belongs to a guest that died then:
 //
 //   - If ukpd has reported it running since, the window starts over at that
-//     report, so the outage is not billed.
+//     report, so the outage is not billed. A flush may already have billed
+//     past that report, while the restart was not known yet; the window then
+//     continues from the end of that record, so nothing is billed twice.
 //   - Otherwise the window is dropped, and the instance is billed again from
 //     its next running event.
 //
 // Either way, the time between the window's last record and the guest's
 // death is not billed. The kubelet reports the start to the second, so an
-// event in that second counts as the new ukpd's. Reports whether anything
-// changed. Caller holds the windows lock.
+// event in that second counts as the new ukpd's. That misreads only an event
+// the old ukpd wrote in its last second when the new one started within the
+// same second; reading it the other way would drop guests the new ukpd boots
+// in its first second. Reports whether anything changed. Caller holds the
+// windows lock.
 func (p *processor) sweepRuntimeLocked(started time.Time) bool {
 	var dropped, restarted int
 	for _, w := range p.windows.all() {
@@ -286,7 +302,10 @@ func (p *processor) sweepRuntimeLocked(started time.Time) bool {
 			continue
 		}
 		if !w.confirmedAt.Before(started) {
-			w.runningSince, w.reportedUntil, w.records = w.confirmedAt, w.confirmedAt, 0
+			w.runningSince, w.records = w.confirmedAt, 0
+			if w.reportedUntil.Before(w.confirmedAt) {
+				w.reportedUntil = w.confirmedAt
+			}
 			restarted++
 			continue
 		}
