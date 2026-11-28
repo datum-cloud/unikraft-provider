@@ -54,8 +54,8 @@ func newOutputWriter(path string, rotateSizeBytes int64, rotateMaxAge time.Durat
 // whose id is already among the last lines of the file is skipped, so a
 // batch retried after a failed or cut-short write, or appended again after a
 // restart, adds only what is missing. Only this projector appends, and it
-// rotates the file only after a write succeeded, so an earlier attempt is
-// always at the end of the current file. If that attempt was cut short
+// rotates the file only once the checkpoint no longer lists anything it
+// wrote, so an earlier attempt is always at the end of the current file. If that attempt was cut short
 // mid-line, a newline goes first, so the cut line cannot swallow the next
 // record.
 func (w *outputWriter) append(recs ...record) error {

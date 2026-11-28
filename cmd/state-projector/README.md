@@ -280,7 +280,9 @@ The Vector side ships separately in `datum-infra`
   writing one, the guest's window stays open until the next event for that
   guest, such as the `running` event when ukpd boots it again, and that gap
   is billed. A restart of the projector itself checks for this (see
-  "Restarts"); a running projector does not yet.
+  "Restarts"); a running projector does not yet. When the `ukpd` container
+  restarts alone, the running projector also saves those windows, and its
+  next restart keeps them, since ukpd then started before that save.
 - **The events file itself has no built-in cap** (vendor-confirmed — see
   "How it works" above): if nothing ever rotates it, it grows unbounded on
   the same `ukp-run` hostPath `ukpd` depends on. Rotating it is an external,

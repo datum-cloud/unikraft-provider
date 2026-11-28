@@ -437,3 +437,62 @@ type truncatedInfo struct {
 }
 
 func (t truncatedInfo) Size() int64 { return t.size }
+
+func TestWaitForRuntime(t *testing.T) {
+	runtimeWait = 50 * time.Millisecond
+	t.Cleanup(func() { runtimeWait = 2 * time.Minute })
+	started := time.Now().Add(-time.Hour).Truncate(time.Second)
+
+	t.Run("known", func(t *testing.T) {
+		svc := &Service{cfg: Config{NodeName: "node-1"}, runtime: runningRuntime(started)}
+		if got, ok := svc.waitForRuntime(context.Background()); !ok || !got.Equal(started) {
+			t.Errorf("waitForRuntime() = %s, %t; want %s, true", got, ok, started)
+		}
+	})
+	t.Run("no node name", func(t *testing.T) {
+		svc := &Service{runtime: runningRuntime(started)}
+		if _, ok := svc.waitForRuntime(context.Background()); ok {
+			t.Error("known without a node name")
+		}
+	})
+	t.Run("never settles", func(t *testing.T) {
+		svc := &Service{cfg: Config{NodeName: "node-1"}, runtime: newRuntimeTracker("node-1")}
+		begin := time.Now()
+		if _, ok := svc.waitForRuntime(context.Background()); ok {
+			t.Error("known although the pod watch never synced")
+		}
+		if waited := time.Since(begin); waited > 5*time.Second {
+			t.Errorf("waited %s, want about runtimeWait", waited)
+		}
+	})
+	t.Run("context done", func(t *testing.T) {
+		runtimeWait = time.Hour
+		svc := &Service{cfg: Config{NodeName: "node-1"}, runtime: newRuntimeTracker("node-1")}
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, ok := svc.waitForRuntime(ctx); ok {
+			t.Error("known after the context ended")
+		}
+	})
+}
+
+// A failed checkpoint save must leave the offset file alone, so it never
+// runs ahead of the checkpoint and looks like an earlier version ran.
+func TestFailedSaveLeavesOffsetFileBehind(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "vm-state.events")
+	store := newCheckpointStore(events)
+	if err := store.save(checkpoint{Events: position{Offset: 10}}); err != nil {
+		t.Fatal(err)
+	}
+	// A directory where the temp file should go makes the next save fail.
+	if err := os.Mkdir(store.path+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.save(checkpoint{Events: position{Offset: 20}}); err == nil {
+		t.Fatal("save succeeded although its temp file could not be written")
+	}
+	if got, _ := store.legacyOffset(); got != 10 {
+		t.Errorf("offset file = %d after a failed save, want 10", got)
+	}
+}

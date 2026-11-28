@@ -299,8 +299,11 @@ func (p *processor) persistLocked() {
 	p.pending = nil
 	// If this save fails, the checkpoint on disk still lists the records
 	// just written, and the writer skips them when a restart retries them.
-	p.saveLocked()
-	p.out.rotateIfNeeded()
+	// That works only while they are still at the end of the current file,
+	// so the file is not rotated until a save succeeds.
+	if p.saveLocked() {
+		p.out.rotateIfNeeded()
+	}
 }
 
 // saveLocked writes the checkpoint, reporting whether it succeeded or there

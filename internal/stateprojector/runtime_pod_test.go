@@ -72,3 +72,16 @@ func TestRuntimeTrackerWithoutNodeNameKnowsNothing(t *testing.T) {
 		t.Error("known without a node name")
 	}
 }
+
+// Two ukp-runtime pods on one node means a replacement is in progress, so
+// which ukpd the guests belong to is not settled.
+func TestRuntimeTrackerWithTwoPodsKnowsNothing(t *testing.T) {
+	started := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	r := newRuntimeTracker("node-1")
+	r.upsert(runtimePodOn("a", "node-1", started))
+	r.upsert(runtimePodOn("b", "node-1", started.Add(time.Hour)))
+	r.markSynced()
+	if _, ok := r.ukpdStartedAt(); ok {
+		t.Error("known with two ukp-runtime pods on the node")
+	}
+}
