@@ -5,7 +5,7 @@
 apiVersion: compute.datumapis.com/v1alpha
 kind: RuntimeClass
 metadata:
-  name: unikernel
+  name: microvm
 spec:
   controllerName: compute.datumapis.com/unikraft-provider
   # A unikernel guest is a microVM, so the interface is handed to the
@@ -13,7 +13,7 @@ spec:
   # namespace. Without this the class takes the Netns default and the guest is
   # given a veth it cannot consume.
   networkAttachment: Hypervisor
-  displayName: Unikernel fast path
+  displayName: MicroVM
   description: >-
     Starts in a fraction of the time a container platform takes and carries very
     little per-instance overhead, in exchange for narrow image compatibility.
