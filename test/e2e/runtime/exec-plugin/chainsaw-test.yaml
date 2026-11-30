@@ -44,3 +44,21 @@ spec:
               # ukpd hands Firecracker <images-path>/<rom>; a missing file fails every exec-enabled boot.
               kubectl -n unikraft-system exec "$POD" -c ukpd -- sh -c \
                 'rom=$(jq -r ".[0].rom" /usr/lib/ukp/plugins/images.json); ls -laL "/var/lib/ukp/images/$rom"'
+    - name: assert the metrics bridge serves ukpd's metrics, token required
+      try:
+        - script:
+            content: |
+              set -eu
+              POD=$(kubectl -n unikraft-system get pod -l app=ukp-runtime -o jsonpath='{.items[0].metadata.name}')
+              URL=http://127.0.0.1:45233/metrics/controller
+              CODE=$(kubectl -n unikraft-system exec "$POD" -c ukpd -- \
+                curl -s -o /dev/null -w '%{http_code}' "$URL" || true)
+              echo "without token: $CODE"
+              [ "$CODE" = 401 ]
+              # The token ukpd was started with (set in test/e2e/kind/setup.sh).
+              kubectl -n unikraft-system exec "$POD" -c ukpd -- sh -c '
+                set -eu
+                . /etc/ukp-secrets/ukp.secrets.conf
+                [ -n "$UKP_PROMETHEUS_API_TOKEN" ]
+                curl -fsS -H "Authorization: Bearer $UKP_PROMETHEUS_API_TOKEN" "'"$URL"'"' \
+                | grep -q "^vmdb_instances"

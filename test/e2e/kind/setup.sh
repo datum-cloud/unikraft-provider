@@ -84,6 +84,8 @@ metadata:
     pod-security.kubernetes.io/enforce: privileged
 EOF
 printf '%s\n' "$UKP_AGENT_CREDENTIALS" > /tmp/ukp.secrets.conf
+# Metrics token, so the exec-plugin test can assert ukpd enforces it.
+printf '%s\n' 'UKP_PROMETHEUS_API_TOKEN="e2e-metrics-token"' >> /tmp/ukp.secrets.conf
 kubectl -n unikraft-system create secret generic ukp-runtime-credentials \
   --from-file=ukp.secrets.conf=/tmp/ukp.secrets.conf --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 rm -f /tmp/ukp.secrets.conf
