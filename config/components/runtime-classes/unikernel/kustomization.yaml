@@ -18,3 +18,9 @@ patches:
         path: /metadata/annotations
         value:
           compute.datumapis.com/superseded-by: microvm
+      - op: replace
+        path: /spec/displayName
+        value: Unikernel fast path
+      - op: replace
+        path: /spec/default
+        value: false
