@@ -22,8 +22,8 @@ spec:
   isolation:
     boundary: unikernel
     description: >-
-      Each instance runs as its own unikernel in its own virtual machine. There
-      is no kernel shared with another tenant.
+      Each instance runs in its own lightweight virtual machine with a minimal
+      kernel. No kernel is shared between tenants.
   capabilities:
     features:
       - sandboxRuntime
@@ -35,11 +35,11 @@ spec:
       - execTerminal
       - gracefulTermination
     compatibility: >-
-      Runs images whose application binary is position-independent. The root
-      filesystem is held in memory, so image size counts against the instance's
-      memory and disk-backed volumes are not available. Images in a private
-      registry are pulled with the credentials the instance names in its image
-      pull secrets.
+      Runs x86_64 images built with datumctl compute build that include every
+      file the program loads. The root filesystem is held in memory, so image
+      size counts against the instance's memory and disk-backed volumes are not
+      available. Images in a private registry are pulled with the credentials
+      the instance names in its image pull secrets.
   lifecycle:
     typicalStartupTime: 7s
     description: >-
