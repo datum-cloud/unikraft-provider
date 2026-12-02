@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -97,5 +98,45 @@ func TestCleanupOldRotations(t *testing.T) {
 	w2.cleanupOldRotations()
 	if _, err := os.Stat(veryOld); err != nil {
 		t.Errorf("rotateMaxAge=0 must disable the backstop: %v", err)
+	}
+}
+
+// A batch appended again, after a restart or a retried write, adds only the
+// records the file does not already end with.
+func TestAppendSkipsRecordsAlreadyWritten(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vm-state.usage")
+	w := newOutputWriter(path, 0, 0, &stats{})
+	a := record{ID: "a", UUID: "u", DurationS: 1}
+	b := record{ID: "b", UUID: "u", DurationS: 2}
+	if err := w.append(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.append(a, b); err != nil {
+		t.Fatal(err)
+	}
+	recs := readRecords(t, path)
+	if len(recs) != 2 || recs[0].ID != "a" || recs[1].ID != "b" {
+		t.Fatalf("records = %+v, want a then b once each", recs)
+	}
+}
+
+// A write cut short leaves a partial last line. The next append starts on a
+// new line, so the partial line cannot swallow its first record.
+func TestAppendAfterCutLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vm-state.usage")
+	if err := os.WriteFile(path, []byte(`{"id":"a","uuid":"u"}`+"\n"+`{"id":"b","uu`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := newOutputWriter(path, 0, 0, &stats{})
+	if err := w.append(record{ID: "b", UUID: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+	if len(lines) != 3 || lines[2] != `{"id":"b","project":"","instance":"","uuid":"u","vcpu_milli":0,"memory_bytes":0,"start":"","end":"","duration_s":0}` {
+		t.Fatalf("file after append = %q", b)
 	}
 }
