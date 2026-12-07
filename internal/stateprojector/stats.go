@@ -31,6 +31,7 @@ type stats struct {
 	rotations           atomic.Int64
 	rotationDeletes     atomic.Int64
 	projectLabelMissing atomic.Int64
+	checkpointErrors    atomic.Int64
 }
 
 // statsSource supplies the point-in-time gauges the heartbeat can't track as
@@ -38,6 +39,7 @@ type stats struct {
 type statsSource struct {
 	indexedInstances func() int
 	openWindows      func() int
+	pendingRecords   func() int
 }
 
 // logHeartbeat runs unconditionally (not only under -debug) and is the first
@@ -57,7 +59,8 @@ func logHeartbeat(ctx context.Context, s *stats, src statsSource, interval time.
 				"dropped_no_uuid=%d dropped_no_state=%d decode_errors=%d "+
 				"windows_open=%d windows_opened=%d windows_closed=%d "+
 				"records_written=%d write_errors=%d unresolved=%d indexed_instances=%d watch_errors=%d "+
-				"stale_events=%d overbilled=%d rotations=%d rotation_deletes=%d project_label_missing=%d",
+				"stale_events=%d overbilled=%d rotations=%d rotation_deletes=%d project_label_missing=%d "+
+				"pending_records=%d checkpoint_errors=%d",
 				time.Since(start).Round(time.Second),
 				s.eventsReceived.Load(), s.eventsWrongTyp.Load(),
 				s.noUUID.Load(), s.noState.Load(), s.decodeErrors.Load(),
@@ -66,7 +69,8 @@ func logHeartbeat(ctx context.Context, s *stats, src statsSource, interval time.
 				s.unresolved.Load(), src.indexedInstances(), s.watchErrors.Load(),
 				s.staleEvents.Load(), s.overbilled.Load(),
 				s.rotations.Load(), s.rotationDeletes.Load(),
-				s.projectLabelMissing.Load())
+				s.projectLabelMissing.Load(),
+				src.pendingRecords(), s.checkpointErrors.Load())
 		}
 	}
 }

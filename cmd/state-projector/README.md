@@ -68,13 +68,9 @@ ukpd ──vm.state_change──▶ /var/run/ukp/vm-state.events ──▶ state
    moment an event fires — a redeploy or brief crash of this component could
    miss an event a socket would have delivered. A file sink has no such
    requirement: ukpd keeps appending regardless of whether anything is
-   reading, and the tailer resumes from a persisted byte offset
-   (`<events-path>.offset`) across restarts, so a restart re-reads only what
-   it missed rather than replaying everything or skipping a gap. Replaying
-   an already-processed event is safe: every transition in `processor.go` is
-   idempotent (re-entering `running` or re-closing an already-closed window
-   is a no-op), so an at-least-once read is enough — no exactly-once offset
-   bookkeeping is needed.
+   reading, and a restarted projector resumes reading exactly where its saved
+   state ends (see "Restarts" below), so it re-reads only what it missed
+   rather than replaying everything or skipping a gap.
 
    The two halves name this file differently, and both are correct: ukpd's
    `log-sinks.json` says `/run/ukp/...` because its `debian:trixie-slim` image
@@ -158,6 +154,111 @@ ukpd ──vm.state_change──▶ /var/run/ukp/vm-state.events ──▶ state
    and a single `data.value` per event (`vcpu * duration_s`, and
    `(memory_bytes / 2^30) * duration_s` — memory billed in GiB-seconds).
 
+### Restarts
+
+A restart of the projector does not change what gets billed. Its state lives
+in a checkpoint next to the events file (`<events-path>.checkpoint`):
+
+- every open window, with its start, the end of its last record, and its
+  attribution;
+- how far into the events file that state reaches, by offset and by file
+  identity (device and inode);
+- records already accounted for but not yet confirmed written to the output.
+
+The checkpoint is replaced atomically after every batch of events and every
+flush, always before the records that step produced are appended. If the
+projector dies between the two, the next run appends the same records again.
+Before every append the projector reads the end of the output file and skips
+records whose id is already there, and it starts a new line if an earlier
+write was cut off mid-line. So a retried or replayed record is written once,
+without relying on deduplication further down.
+
+On start, the projector loads the checkpoint, reads the events it missed, and
+carries on. A window that was open keeps billing from the end of its last
+record, so the time the projector was down is billed exactly once. An
+instance that stopped meanwhile is closed at the time of its stop event.
+
+#### ukpd restarts
+
+Each guest is a child of ukpd and dies with it, and ukpd may not write a stop
+event for each one. So the projector follows the `ukpd` container in the
+`ukp-runtime` pod on its node through the pod watch, finding the pod by the
+node name in `NODE_NAME`, which the DaemonSet sets from `spec.nodeName`. Each
+window remembers when an event last reported its instance running. A window
+that began before ukpd last started belongs to a guest that died then:
+
+- if the new ukpd has reported it running since, the window starts over at
+  that report, so the outage is not billed;
+- otherwise the window is dropped, and the instance is billed again from its
+  next `running` event.
+
+While no `ukpd` container runs on the node (no `ukp-runtime` pod, or its
+`ukpd` restarting or exited), flushes wait and bill nothing, and
+`window ALERT=runtime_down` logs at each flush. They also wait for five
+seconds after ukpd starts, until the sweep below may run. A pod being
+replaced counts as running until its `ukpd` exits, since ukpd and its guests
+live through the grace period. A wrong `NODE_NAME`, or a namespace or label
+that differs from `-runtime-namespace` and `-runtime-pod-label`, looks the
+same as ukpd being down, so that alert on a healthy node means the projector
+cannot find its pod. With no `NODE_NAME`, or `ukpd` running in two
+`ukp-runtime` pods on the node, the projector cannot tell and bills as it
+would without this check.
+
+The time between the window's last record and the guest's death is not
+billed, which is at most one flush interval. The projector settles these
+windows when it reads the first event from the new ukpd, or at the first
+flush at least five seconds after ukpd started, whichever comes first. Events
+the old ukpd wrote before it stopped are read before that, so they still close
+windows at their own time. `window ALERT=runtime_restarted dropped=…
+restarted=…` logs each time. This works the same while the projector runs and
+across its own restart, since the checkpoint keeps that time for every
+window.
+
+The kubelet reports the start of ukpd to the second, so an event in that
+second counts as the new ukpd's. If ukpd restarts within the second its last
+`running` event was written, that one guest's window is read as the new
+ukpd's and stays open until the guest's next event.
+
+#### Windows a restart cannot trust
+
+Before it restores windows, the projector waits up to two minutes to learn
+when ukpd last started. Windows are dropped instead of restored when they can
+no longer be trusted, and `window ALERT=restore_discarded reason=…` names why:
+
+| reason | what happened |
+|---|---|
+| `runtime_unknown` | the start time of ukpd was not known within two minutes, or `NODE_NAME` is unset |
+| `node_rebooted` | the kernel boot id changed, so every guest died with the node |
+| `events_file_missing`, `events_file_replaced`, `events_file_truncated` | events that would have closed a window may be gone |
+| `checkpoint_stale` | the offset file is ahead of the checkpoint, so an earlier version ran after it and billed those events; reading resumes at that offset |
+
+Keeping such a window could bill a stopped instance until its next event, so
+the instance is billed again from its next `running` event instead. An
+instance that keeps running is then not billed until its next state change.
+Pending records are always kept, since they describe usage that already
+happened.
+
+The file identity check expects the events file to be rotated by renaming it
+(see "Ingest" above). A copy-and-truncate rotation keeps the inode, and a
+restart after the file has regrown past the saved offset would resume in the
+middle of it.
+
+Only one projector on a node may read the events and write the output. Before
+it loads the checkpoint, the projector takes an exclusive `flock` on
+`<events-path>.lock`, and a second projector waits (`lock waiting …`) until
+the first one exits. This matters when a rollout starts a new projector
+before the old one has stopped. The kernel releases the lock when the process
+exits, however it exits.
+
+The projector also keeps writing the plain offset file earlier versions
+resumed from (`<events-path>.offset`). A first start with no checkpoint
+resumes from it with no open windows, the way every restart used to behave,
+and a rollback to an earlier version resumes where this one stopped. That
+version does not read the checkpoint, so it bills the instances whose windows
+are open only from their next `running` event, and never appends records
+still pending in the checkpoint, which there are only if the output could not
+be written at the time.
+
 ### Data contract — input and output
 
 - **Input** (`vm.state_change` from ukpd, one JSON object per line):
@@ -196,14 +297,28 @@ The Vector side ships separately in `datum-infra`
 
 - **Projector down (transient):** ukpd's file sink keeps appending regardless
   of whether anything is reading, so no event is lost while the projector is
-  down. On restart, the tailer resumes from its persisted offset
-  (`<events-path>.offset`) and picks up exactly what it missed. This is the
-  main reason this transport replaced the earlier Unix socket, where an
-  absent listener at the moment of an event meant that event was gone.
-- **Projector crash mid-window:** the open window's watermark lives in memory,
-  so a crash after reading a `running` event but before flushing its record loses
-  that in-flight segment — bounded to at most one flush interval (~5 min) of a
-  running instance.
+  down. On restart, the projector resumes from its checkpoint (see "Restarts")
+  and picks up exactly what it missed. This is the main reason this transport
+  replaced the earlier Unix socket, where an absent listener at the moment of
+  an event meant that event was gone.
+- **Projector crash mid-window:** nothing is lost. The checkpoint holds every
+  open window, so the next run bills from the end of the last record. A crash
+  between saving the checkpoint and appending its records appends the missing
+  ones on the next run, and skips the ones already in the file.
+- **Output not writable:** records stay pending, in memory and in the
+  checkpoint, and the next batch of events or flush retries them
+  (`write_errors`, `pending_records`, and `record ALERT=pending_backlog` past
+  1000 records). If the checkpoint itself cannot be saved
+  (`checkpoint ALERT=save_error`), records are held back instead of appended,
+  because a restart from the older checkpoint would bill their span again
+  under a different id.
+- **ukpd restarts:** the guests' windows are settled as described in
+  "ukpd restarts" above. One race remains, when the `ukpd` container
+  restarts in place and the pod watch still shows the old one running for a
+  moment. An event or a flush in that moment bills the outage up to then. A
+  window the new ukpd reported running then continues from the end of that
+  record, so no time is billed twice. The kubelet usually reports the new
+  container within a couple of seconds.
 - **The events file itself has no built-in cap** (vendor-confirmed — see
   "How it works" above): if nothing ever rotates it, it grows unbounded on
   the same `ukp-run` hostPath `ukpd` depends on. Rotating it is an external,
@@ -217,9 +332,10 @@ envelope worth knowing.
 
 Every failure here is silent by nature: an event whose fields we cannot read
 produces no record, which looks exactly like an idle node. So each stage logs a
-greppable `tag key=value` line. Tags: `boot`, `podwatch`, `podindex`, `conn`,
-`event`, `window`, `resolve`, `record`, `rotate`, `stats`. `-debug` adds per-event,
-per-pod and per-resolution detail; everything below is on by default.
+greppable `tag key=value` line. Tags: `boot`, `lock`, `checkpoint`, `podwatch`,
+`podindex`, `conn`, `event`, `window`, `resolve`, `record`, `rotate`, `stats`.
+`-debug` adds per-event, per-pod and per-resolution detail; everything below is
+on by default.
 
 **Start with the `stats` heartbeat** (every `-stats-interval`, default 1m) — one
 line that says whether anything is arriving and anything is coming out:
@@ -230,7 +346,7 @@ stats uptime=5m0s events_received=42 events_wrong_type=0 \
   windows_open=3 windows_opened=7 windows_closed=4 \
   records_written=19 write_errors=0 unresolved=0 indexed_instances=12 \
   watch_errors=0 stale_events=0 overbilled=0 rotations=0 rotation_deletes=0 \
-  project_label_missing=0
+  project_label_missing=0 pending_records=0 checkpoint_errors=0
 ```
 
 `podwatch synced` similarly reports both indexes once caches are usable:
@@ -248,10 +364,11 @@ Reading it:
 | `unresolved` rising | attribution failing; `resolve failed reason=pod_not_indexed` — no provider Pod's containerID matches this uuid yet (pod watch not synced, or the Pod's container hasn't started) |
 | `project_label_missing` rising | a real provider Pod's namespace has no `meta.datumapis.com/upstream-cluster-name` label — `podindex ALERT=missing_project_label` names the namespace; per `compute`'s own controller this is misconfiguration, not transient. Records still emit, with `project: "-"` |
 | `records_written=0` with `windows_open>0` | instances are running but nothing is billed — check `record write_error` and the output path |
-| `write_errors` rising | the output hostPath is not writable; the watermark is not advanced, so the next flush retries the span |
+| `write_errors` rising | the output hostPath is not writable; the records stay pending and the next batch or flush retries them |
+| `checkpoint_errors` rising | the checkpoint next to the events file cannot be saved; records are held back until it can |
 | `stale_events` / `overbilled` non-zero | see the time-base hazard below |
 
-Two alerts are worth paging on, both about billing correctness:
+These alerts are worth paging on, all about billing correctness:
 
 - `window WARN=stale_open … skew=…` — a window was opened from a replayed event
   whose timestamp is well behind wall clock. Because flushes are computed against
@@ -259,6 +376,20 @@ Two alerts are worth paging on, both about billing correctness:
 - `window ALERT=overbilled … overbilled_s=…` — a wall-clock flush already billed
   past the point where the instance actually stopped. The number is how many
   seconds were over-billed, and the true close is clamped to zero duration.
+- `window ALERT=restore_discarded reason=… windows=…` — a restart dropped open
+  windows it could not trust (see "Restarts"). Those instances are not billed
+  until their next `running` event.
+- `window ALERT=runtime_restarted … dropped=… restarted=…` — ukpd restarted and
+  its guests died with it. Expected when the `ukp-runtime` pod is replaced;
+  `dropped` counts guests ukpd has not brought back yet.
+- `window ALERT=runtime_down open_windows=…` — ukpd is not running on this
+  node, so billing waits. Expected for a minute or two while the
+  `ukp-runtime` pod is replaced. Longer means ukpd is crash-looping or the
+  projector's `NODE_NAME` is wrong.
+- `record ALERT=pending_backlog pending=…` — records have not been written for
+  a long time and pile up in memory and in the checkpoint.
+- `checkpoint ALERT=save_error` — the checkpoint cannot be saved, so no
+  records are being appended on this node.
 
 A normal instance lifecycle reads:
 
@@ -326,7 +457,8 @@ window (re-read to confirm no double-counting).
 Tests live in `internal/stateprojector`, one file per source file. Notably:
 
 - `file_source_test.go`: tailing appended lines, holding back an incomplete
-  trailing line until it's completed, resuming from a persisted offset,
+  trailing line until it's completed and committing only up to it, resuming
+  from a start offset,
   and reopening from the start when the file at the events path is
   replaced (simulating an external rotation),
 - `event_test.go`: event-key parsing (the real `vm`/`prev`/`new` vendor
@@ -339,7 +471,22 @@ Tests live in `internal/stateprojector`, one file per source file. Notably:
   state even with no old-state field; staying open when the new state is
   unparseable; incremental flush + deterministic ids; unresolved
   attribution failing toward `-` (emit rather than drop),
-- `writer_test.go`: output-file rotation and age-based cleanup.
+- `writer_test.go`: output-file rotation and age-based cleanup, skipping
+  records already at the end of the file, and starting a new line after a
+  cut-off one,
+- `checkpoint_test.go`: a running instance billed across a restart with no
+  gap or overlap and its attribution intact, a stop read after the restart
+  closing the restored window, a ukpd restart while the projector runs and
+  while it is down (including one learned late, flushes waiting while ukpd is
+  down, and the old ukpd's last events read first), pending
+  records surviving a restart and a failed append, records held back while
+  the checkpoint cannot be saved, the fallback to the legacy offset file, and
+  every case that drops restored windows,
+- `runtime_pod_test.go`: whether ukpd is up, down or unknown through a pod
+  replacement, ignoring pods on other nodes, in other namespaces or with
+  other labels,
+- `lock_test.go`: a second projector waiting until the first releases the
+  lock.
 
 Run with:
 
