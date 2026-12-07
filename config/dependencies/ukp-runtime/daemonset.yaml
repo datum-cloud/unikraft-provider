@@ -174,6 +174,32 @@ spec:
             - name: host-machine-id
               mountPath: /var/lib/dbus/machine-id
               readOnly: true
+        # Exposes ukpd's metrics socket (TCP dropped in 0.16) on the node's
+        # :45233 for the collectors. ukpd still checks the token.
+        - name: metrics-bridge
+          image: alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
+          imagePullPolicy: IfNotPresent
+          args:
+            - TCP-LISTEN:45233,fork,reuseaddr
+            - UNIX-CONNECT:/var/run/ukp/ukpd-metrics.api
+          # Peaks at ~2.6 MiB under 50 concurrent scrapes.
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              memory: 32Mi
+          # Root only to reach the root-owned socket; no caps, read-only mounts.
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: ukp-run
+              mountPath: /var/run/ukp
+              readOnly: true
       volumes:
         # Persistent runtime data lives on the node's XFS-quota UserVolume,
         # which Talos mounts at /var/mnt/ukp (the default /var is not a

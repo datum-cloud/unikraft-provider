@@ -1,0 +1,26 @@
+# The old name of microvm, built from it so the two stay identical. It stays
+# published for workloads that still use it, but isn't offered for new ones.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../microvm
+
+patches:
+  - target:
+      kind: RuntimeClass
+      name: microvm
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: unikernel
+      - op: add
+        path: /metadata/annotations
+        value:
+          compute.datumapis.com/superseded-by: microvm
+      - op: replace
+        path: /spec/displayName
+        value: Unikernel fast path
+      - op: replace
+        path: /spec/default
+        value: false
