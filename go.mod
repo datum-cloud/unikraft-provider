@@ -2,7 +2,7 @@ module go.datum.net/unikraft-provider
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	go.datum.net/compute v0.12.13
