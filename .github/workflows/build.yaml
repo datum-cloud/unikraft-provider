@@ -89,9 +89,12 @@ jobs:
   # Resolves the runtime reference the bundle pins. When the build was skipped,
   # the source tag already exists and only its digest is read. When a main or
   # release run built a new image, it points the source tag at that build,
-  # unless another run got there first. A run on any other branch never
-  # creates a source tag, so production only ever ships a source tag built by
-  # main or a release; that run's bundle pins its own build tag instead.
+  # unless another run got there first. A release starts two runs, one for the
+  # pushed v* tag and one for the release event, and both count as release
+  # runs, so both bundles for that version pin the same reference. A run on any
+  # other branch never creates a source tag, so production only ever ships a
+  # source tag built by main or a release; that run's bundle pins its own build
+  # tag instead.
   pin-runtime-image:
     needs:
       - validate-kustomize
@@ -109,7 +112,7 @@ jobs:
     concurrency:
       group: >-
         ${{ needs.publish-runtime-image.result == 'success'
-        && (github.ref == 'refs/heads/main' || github.event_name == 'release')
+        && (github.ref == 'refs/heads/main' || github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v'))
         && format('ukp-runtime-{0}', needs.runtime-image-tag.outputs.tag)
         || format('ukp-runtime-pin-{0}', github.run_id) }}
       cancel-in-progress: false
@@ -123,7 +126,7 @@ jobs:
       IMAGE: ghcr.io/datum-cloud/ukp-runtime
       SOURCE_TAG: ${{ needs.runtime-image-tag.outputs.tag }}
       BUILT_TAG: ${{ needs.publish-runtime-image.outputs.tag }}
-      MAY_TAG_SOURCE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' }}
+      MAY_TAG_SOURCE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') }}
     steps:
       - uses: actions/checkout@v7
         with:
