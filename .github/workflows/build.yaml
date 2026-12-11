@@ -5,7 +5,10 @@ on:
   release:
     types: ["published"]
 
-# All jobs derive the same commit-pinned tag, so the images and bundle stay in lockstep.
+# The provider and state-projector images carry the commit-pinned tag, so they
+# and the bundle stay in lockstep. The runtime image is the exception: it is
+# named by its source, so a commit that leaves build/ukp-runtime alone leaves
+# the runtime's image reference alone too (see runtime-image-tag below).
 
 jobs:
   validate-kustomize:
@@ -25,11 +28,48 @@ jobs:
       platforms: linux/amd64,linux/arm64
     secrets: inherit
 
+  # Every guest on a compute node is a child of the ukp-runtime pod, so a new
+  # runtime image reference in the bundle replaces that pod on every node and
+  # cold-boots each guest that is awake. The runtime image is therefore named
+  # by its source: src- plus the git tree id of build/ukp-runtime, which
+  # changes only when a file in that directory does. The image is built only
+  # when no image carries that tag yet, so a release that leaves the runtime
+  # alone stamps the same reference as the one before it.
+  runtime-image-tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      published: ${{ steps.lookup.outputs.published }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: tag
+        run: |
+          tree="$(git rev-parse HEAD:build/ukp-runtime)"
+          echo "tag=src-${tree:0:16}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Only a missing tag may trigger a build. Any other lookup error fails the
+      # run, because a needless rebuild would restart guests on every node.
+      - id: lookup
+        env:
+          IMAGE: ghcr.io/datum-cloud/ukp-runtime:${{ steps.tag.outputs.tag }}
+        run: .github/scripts/image-exists.sh "$IMAGE" published >> "$GITHUB_OUTPUT"
+
   # The runtime image installs vendor packages and downloads the kernel, so both
   # credentials go in as build secrets. Quoting keeps the multi-line auth file intact.
   publish-runtime-image:
     needs:
       - validate-kustomize
+      - runtime-image-tag
+    if: needs.runtime-image-tag.outputs.published != 'true'
     permissions:
       id-token: write
       contents: read
@@ -46,9 +86,89 @@ jobs:
         "unikraft-apt-auth=${{ secrets.UNIKRAFT_APT_AUTH }}"
         "unikraft-registry-auth=${{ secrets.UNIKRAFT_REGISTRY_AUTH }}"
 
-  # The per-second billing state-projector: a small node sidecar in the
-  # ukp-runtime DaemonSet that enriches the runtime lifecycle stream with project
-  # attribution for the edge Vector agent.
+  # Resolves the runtime reference the bundle pins. When the build was skipped,
+  # the source tag already exists and only its digest is read. When a main or
+  # release run built a new image, it points the source tag at that build,
+  # unless another run got there first. A release starts two runs, one for the
+  # pushed v* tag and one for the release event, and both count as release
+  # runs, so both bundles for that version pin the same reference. A run on any
+  # other branch never creates a source tag, so production only ever ships a
+  # source tag built by main or a release; that run's bundle pins its own build
+  # tag instead.
+  pin-runtime-image:
+    needs:
+      - validate-kustomize
+      - runtime-image-tag
+      - publish-runtime-image
+    if: >-
+      !cancelled()
+      && needs.validate-kustomize.result == 'success'
+      && needs.runtime-image-tag.result == 'success'
+      && (needs.publish-runtime-image.result == 'success' || needs.publish-runtime-image.result == 'skipped')
+    # Serialises the check-then-tag below across the runs that may write the
+    # source tag, so two of them cannot both write it. Every other run only
+    # reads, so it gets a group of its own: GitHub keeps one pending job per
+    # group and cancels the others, and a cancelled pin skips its bundle.
+    concurrency:
+      group: >-
+        ${{ needs.publish-runtime-image.result == 'success'
+        && (github.ref == 'refs/heads/main' || github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v'))
+        && format('ukp-runtime-{0}', needs.runtime-image-tag.outputs.tag)
+        || format('ukp-runtime-pin-{0}', github.run_id) }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ref: ${{ steps.digest.outputs.ref }}
+    env:
+      IMAGE: ghcr.io/datum-cloud/ukp-runtime
+      SOURCE_TAG: ${{ needs.runtime-image-tag.outputs.tag }}
+      BUILT_TAG: ${{ needs.publish-runtime-image.outputs.tag }}
+      MAY_TAG_SOURCE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # First writer wins: if a concurrent run already tagged its own build,
+      # keep that one, so every bundle for this source pins the same digest.
+      - name: Tag the new build with its source tag
+        if: needs.publish-runtime-image.result == 'success' && env.MAY_TAG_SOURCE == 'true'
+        run: |
+          # A separate statement, so a failed lookup fails the step instead of
+          # reading as "missing" and overwriting a tag another run just wrote.
+          exists="$(.github/scripts/image-exists.sh "${IMAGE}:${SOURCE_TAG}" exists)"
+          if [ "$exists" = "exists=true" ]; then
+            echo "${IMAGE}:${SOURCE_TAG} already exists; keeping it"
+          else
+            docker buildx imagetools create --tag "${IMAGE}:${SOURCE_TAG}" "${IMAGE}:${BUILT_TAG}"
+          fi
+      - id: digest
+        env:
+          BUILT_HERE: ${{ needs.publish-runtime-image.result == 'success' }}
+        run: |
+          tag="$SOURCE_TAG"
+          if [ "$BUILT_HERE" = "true" ] && [ "$MAY_TAG_SOURCE" != "true" ]; then
+            tag="$BUILT_TAG"
+          fi
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${tag}" --format '{{json .Manifest}}' | jq -r .digest)"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "::error::no digest for ${IMAGE}:${tag}"; exit 1 ;;
+          esac
+          echo "ref=${tag}@${digest}" >> "$GITHUB_OUTPUT"
+
+  # The per-second billing state-projector: a small node agent in its own
+  # ukp-state-projector DaemonSet that enriches the runtime lifecycle stream
+  # with project attribution for the edge Vector agent. It is not part of the
+  # ukp-runtime pod, so its per-commit tag never replaces the runtime.
   publish-state-projector-image:
     needs:
       - validate-kustomize
@@ -64,12 +184,19 @@ jobs:
       platforms: linux/amd64
     secrets: inherit
 
-  # Pin every image to the tag its job published, then push the config tree as the bundle.
+  # Pin every image to the reference its job produced, then push the config tree
+  # as the bundle. The explicit condition lets the bundle publish when the
+  # runtime build was skipped, which is the normal case.
   publish-kustomize-bundle:
     needs:
       - publish-container-image
-      - publish-runtime-image
+      - pin-runtime-image
       - publish-state-projector-image
+    if: >-
+      !cancelled()
+      && needs.publish-container-image.result == 'success'
+      && needs.pin-runtime-image.result == 'success'
+      && needs.publish-state-projector-image.result == 'success'
     uses: datum-cloud/actions/.github/workflows/publish-kustomize-bundle.yaml@v1.31.0
     with:
       bundle-name: ghcr.io/datum-cloud/unikraft-provider-kustomize
@@ -77,10 +204,11 @@ jobs:
       # The ukp-runtime overlay adds a seed-users container via a patch, so its
       # image can only be pinned by an images transformer that runs AFTER the
       # patch — i.e. one on the overlay itself, not the base. Stamp the overlay
-      # with the same tag as the base so seed-users matches ukpd/agent.
+      # with the same reference as the base so seed-users matches ukpd/agent.
+      # The runtime reference is the source tag plus its digest (tag@digest).
       images: |
         - { path: config/default, name: ghcr.io/datum-cloud/unikraft-provider, tag: "${{ needs.publish-container-image.outputs.tag }}" }
-        - { path: config/dependencies/ukp-runtime, name: ghcr.io/datum-cloud/ukp-runtime, tag: "${{ needs.publish-runtime-image.outputs.tag }}" }
-        - { path: config/overlays/ukp-runtime, name: ghcr.io/datum-cloud/ukp-runtime, tag: "${{ needs.publish-runtime-image.outputs.tag }}" }
+        - { path: config/dependencies/ukp-runtime, name: ghcr.io/datum-cloud/ukp-runtime, tag: "${{ needs.pin-runtime-image.outputs.ref }}" }
+        - { path: config/overlays/ukp-runtime, name: ghcr.io/datum-cloud/ukp-runtime, tag: "${{ needs.pin-runtime-image.outputs.ref }}" }
         - { path: config/dependencies/ukp-runtime, name: ghcr.io/datum-cloud/ukp-state-projector, tag: "${{ needs.publish-state-projector-image.outputs.tag }}" }
     secrets: inherit

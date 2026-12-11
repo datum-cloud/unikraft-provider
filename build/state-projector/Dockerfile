@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 # The per-second billing state-projector: a small node agent that turns the
 # runtime's vm.state_change lifecycle stream into project-attributed usage
-# windows for the edge Vector agent to meter. Builds the static sidecar binary
-# from this repo and runs it as root — like the other ukp-runtime node
-# containers, it writes to root-owned hostPaths (/var/run/ukp).
+# windows for the edge Vector agent to meter. Builds the static binary from
+# this repo and runs it as root, because it writes to a root-owned hostPath
+# (/var/run/ukp) that the ukp-runtime containers share.
 #
 # Build:
 #   docker build -t ukp-state-projector:TAG build/state-projector/

@@ -1,0 +1,113 @@
+# Per-second usage billing: tails the vm.state_change file sink,
+# attributes each instance to its project (via the provider Pod whose
+# container status containerID matches the ukpd instance uuid), and
+# appends windowed usage JSONL to /var/run/ukp/vm-state.usage for the
+# edge billing-usage-collector Vector agent to tail. See
+# docs/enhancements/per-second-usage-billing/.
+#
+# It runs in its own DaemonSet, not as a container in ukp-runtime, because
+# its image is built from this repository's Go code and changes with almost
+# every commit. Any change to the ukp-runtime pod template replaces that pod,
+# and replacing it kills every guest that is awake on the node. Here a new
+# state-projector image replaces only this pod. The two pods share nothing
+# but the ukp-run hostPath, which both mount.
+#
+# A restart of this pod keeps billing intact: the projector saves its open
+# windows in a checkpoint on ukp-run and holds a lock there, so while a
+# rollout overlaps an old and a new projector, the new one waits for the old
+# one to exit (see cmd/state-projector/README.md, "Restarts").
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ukp-state-projector
+  namespace: unikraft-system
+  labels:
+    app.kubernetes.io/name: ukp-state-projector
+    app.kubernetes.io/component: state-projector
+    app.kubernetes.io/part-of: unikraft-provider
+spec:
+  selector:
+    matchLabels:
+      app: ukp-state-projector
+  template:
+    metadata:
+      labels:
+        app: ukp-state-projector
+        app.kubernetes.io/name: ukp-state-projector
+        app.kubernetes.io/component: state-projector
+        app.kubernetes.io/part-of: unikraft-provider
+    spec:
+      # The ukp-runtime service account carries the pod and namespace read
+      # access in state-projector-rbac.yaml. Reusing it avoids swapping the
+      # ClusterRoleBinding subject, which would leave a reconcile gap.
+      serviceAccountName: ukp-runtime
+      # The same network and scheduling as ukp-runtime, where this container
+      # ran until it moved here, so it reaches the API server the same way and
+      # lands on exactly the nodes that run ukpd.
+      hostNetwork: true
+      dnsPolicy: Default
+      priorityClassName: system-node-critical
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: compute.datumapis.com/runtime
+                    operator: In
+                    values: ["unikraft"]
+                  - key: unikraft.com/virtual-kubelet
+                    operator: DoesNotExist
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: state-projector
+          image: ghcr.io/datum-cloud/ukp-state-projector:latest
+          imagePullPolicy: IfNotPresent
+          # Verbose while per-second billing is being validated: -debug adds a
+          # line per event, per attribution and per pod-index change, on top of
+          # the always-on window/record lines and the stats heartbeat. Drop that
+          # arg once the pipeline is trusted — on a busy node it is chatty.
+          args:
+            - -events-path=/var/run/ukp/vm-state.events
+            - -output=/var/run/ukp/vm-state.usage
+            - -stats-interval=1m
+            - -debug=true
+            # The output file lives on ukp-run, a hostPath ukpd also depends
+            # on — left unbounded it can fill that volume. state-projector
+            # rotates by rename (safe for anything already tailing the file,
+            # see README "Rotation") once it hits 64MB; -rotate-max-age is a
+            # disk-safety backstop, not the primary cleanup path — that's
+            # Vector's job, once it exists, since only it knows a file was
+            # fully shipped.
+            - -rotate-size-mb=64
+            - -rotate-max-age=48h
+          env:
+            # The projector follows ukpd on this node, because the guests die
+            # with it, and finds the ukp-runtime pod by this node name.
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+          securityContext:
+            privileged: true
+          volumeMounts:
+            # Tails /run/ukp/vm-state.events (ukpd's file-type log sink) and
+            # appends enriched usage to /run/ukp/vm-state.usage (== both
+            # under /var/run/ukp in-container). Attribution joins on the ukpd
+            # instance uuid via the provider Pod's container status
+            # containerID (see internal/stateprojector/pod_index.go's
+            # resolve()), so it needs no other runtime volume.
+            - name: ukp-run
+              mountPath: /var/run/ukp
+      volumes:
+        - name: ukp-run
+          hostPath:
+            path: /var/run/ukp
+            type: DirectoryOrCreate

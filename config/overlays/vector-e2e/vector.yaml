@@ -174,7 +174,7 @@ spec:
         - name: config
           configMap:
             name: vector-config
-        # Same hostPath ukp-runtime's state-projector writes vm-state.usage to,
+        # Same hostPath state-projector writes vm-state.usage to,
         # read-only here — Vector never writes to it.
         - name: ukp-run
           hostPath:
