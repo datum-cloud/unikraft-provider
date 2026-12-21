@@ -70,13 +70,13 @@ COPY unikraft-cloud-staging.sources /etc/apt/sources.list.d/unikraft-cloud-stagi
 # itself. Taking only some packages from staging installs both, and the two
 # write the same files. Move the set back to stable once the vendor ships the
 # feature there.
-ARG UKP_AGENT_VERSION=6:0.2.5-347+3824162-2staging+deb13
+ARG UKP_AGENT_VERSION=6:0.2.5-353+7771b3e-2staging+deb13
 ARG UKP_CONFIG_VERSION=6:1.4.20-58996bb-2staging+deb13
 ARG UKP_COREDNS_VERSION=6:1.15.0-19+79107d3-2staging+deb13
 ARG UKP_FIRECRACKER_VERSION=6:1.16.1-175+c7c12e7-2staging+deb13
 ARG UKP_NETWORKING_VERSION=6:1.8.3-dec7ca6-2staging+deb13
-ARG UKP_OPENRESTY_VERSION=6:1.31.8.1-57+5e173cc-2staging+deb13
-ARG UKP_PLATFORM_VERSION=6:0.16.0-122+89c1061-2staging+deb13
+ARG UKP_OPENRESTY_VERSION=6:1.31.8.1-59+8292528-2staging+deb13
+ARG UKP_PLATFORM_VERSION=6:0.16.0-155+d337ef6-2staging+deb13
 
 # ukp-remote-cni: server-side CNI shim for kraftlet.
 ARG UKP_REMOTE_CNI_VERSION=6:0.1.1-36+2a1d84a-2staging+deb13
