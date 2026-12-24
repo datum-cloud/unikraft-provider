@@ -3,7 +3,7 @@
 #
 #   state-projector ──/var/run/ukp/vm-state.usage──▶ Vector ──▶ mock gateway
 #
-# state-projector (the ukp-runtime sidecar) appends windowed usage JSONL to
+# state-projector (its own DaemonSet) appends windowed usage JSONL to
 # the node's /var/run/ukp/vm-state.usage. In production/staging/edge the edge
 # billing-usage-collector-unikraft Vector agent (a per-node DaemonSet in
 # datum-infra) tails that same hostPath and emits a billing CloudEvent for

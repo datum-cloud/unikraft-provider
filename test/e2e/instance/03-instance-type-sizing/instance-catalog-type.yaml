@@ -1,0 +1,23 @@
+# Names datumcloud-d1-standard-2, which is NOT published as an InstanceType
+# object in this environment, and sets no container resources. The provider's
+# live read finds nothing, so the Pod's limits must come from the hardcoded
+# catalog (1 vCPU / 2 GiB) — the same values compute's quota path claims.
+apiVersion: compute.datumapis.com/v1alpha
+kind: Instance
+metadata:
+  name: e2e-catalog-type-instance
+spec:
+  runtime:
+    resources:
+      instanceType: datumcloud-d1-standard-2
+    sandbox:
+      containers:
+        - name: app
+          image: datum/bun@sha256:13a3b306652d78df4230d57ca2404dc62788c6c9265e11d76d8f3bc05d1a4efc
+          ports:
+            - name: http
+              port: 3000
+              protocol: TCP
+  networkInterfaces:
+    - network:
+        name: default

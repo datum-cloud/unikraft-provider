@@ -1,4 +1,4 @@
-# RBAC for the ukp-runtime state-projector sidecar: it watches provider Pods
+# RBAC for the ukp-state-projector DaemonSet: it watches provider Pods
 # cluster-wide to map an instance's guest IP to the project namespace + instance
 # name (upstream.instance label), which it records as usage attribution.
 #

@@ -13,7 +13,12 @@ type window struct {
 	uuid          string
 	runningSince  time.Time // when the current running stretch began (window identity)
 	reportedUntil time.Time // watermark of the last emitted record for this window
-	resolved      *info
+	// confirmedAt is the time of the latest event that reported this
+	// instance running. A window last confirmed before the current ukpd
+	// started belongs to a guest that died with an older one (see
+	// processor.sweepRuntimeLocked).
+	confirmedAt time.Time
+	resolved    *info
 
 	records        int    // records emitted for this window, for the close log
 	lastResolveLog string // last attribution failure logged, to avoid repeating it every flush
@@ -46,9 +51,15 @@ func (s *windowStore) getOrOpen(uuid string, at time.Time) (*window, bool) {
 	if w, ok := s.windows[uuid]; ok {
 		return w, false
 	}
-	w := &window{uuid: uuid, runningSince: at, reportedUntil: at}
+	w := &window{uuid: uuid, runningSince: at, reportedUntil: at, confirmedAt: at}
 	s.windows[uuid] = w
 	return w, true
+}
+
+// put stores w, replacing any window for the same uuid. Caller must hold
+// the lock.
+func (s *windowStore) put(w *window) {
+	s.windows[w.uuid] = w
 }
 
 // get requires the lock held.

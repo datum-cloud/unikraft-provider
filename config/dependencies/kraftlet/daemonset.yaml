@@ -46,7 +46,7 @@ spec:
           # imagePullSecrets are forwarded to ukpd) and remote-CNI support
           # (--cni-service/--cni-token). Released kraftlet stops at 0.2, so
           # the feature track is -staging.
-          image: ghcr.io/unikraft-cloud/kraftlet:0.6.0-staging.56
+          image: ghcr.io/unikraft-cloud/kraftlet:0.6.0-staging.102
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c"]
           # Distinct virtual-kubelet node name per host: kraftlet-<node>.
@@ -107,5 +107,47 @@ spec:
             # node outright when its lease lapses, and kraftlet never re-registers.
             - name: KRAFTLET_NODE_PROVIDER_ID
               value: "unikraft://kraftlet-$(NODE_NAME)"
+            # Compute accepts grace periods up to 300s. Without this, kraftlet
+            # caps the wait at its 60s default and kills longer ones early.
+            - name: KRAFTLET_MAX_TERMINATION_GRACE_PERIOD
+              value: "300s"
+            # Must match UKP_PLUGIN_URL in build/ukp-runtime/Dockerfile.
             - name: KRAFTLET_EXEC_PLUGIN_IMAGE
-              value: "oci://unikraft.io/plugins/sandbox:staging"
+              value: "oci://unikraft.io/plugins/sandbox@sha256:00e3bd0ad2982db3c9a51453a30cd8e00a5ea5aec2d758b4fe35b734d0bc6096"
+            # Reach the exec plugin on the instance's link-local address, which
+            # only the host can reach. Link-local needs private-URL mode, and
+            # plugin calls are unauthenticated in it.
+            - name: KRAFTLET_EXEC_PRIVATE_URL
+              value: "true"
+            - name: KRAFTLET_EXEC_LINK_LOCAL
+              value: "true"
+            # Probe the instance's link-local address, which only the host
+            # can reach, rather than its address on the tenant network.
+            - name: KRAFTLET_ENABLE_STARTUP_PROBES
+              value: "true"
+            - name: KRAFTLET_PROBE_LINK_LOCAL
+              value: "true"
+            # Loopback only. The liveness probe reads goroutine stacks from it.
+            - name: KRAFTLET_PPROF_ADDR
+              value: "127.0.0.1:10252"
+          # Restarts a kraftlet whose node heartbeat died in a swallowed panic.
+          # Healthy unless the dump shows such a panic, so a closed port, a slow
+          # answer or an unreachable API server never causes a restart. See the
+          # README section "Liveness probe".
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  if timeout 5 bash -c '
+                    exec 3<>"/dev/tcp/${KRAFTLET_PPROF_ADDR/://}" || exit 1
+                    printf "GET /debug/pprof/goroutine?debug=2 HTTP/1.0\r\n\r\n" >&3
+                    grep -q "^panic(" <&3
+                  ' 2>/dev/null; then
+                    echo "a kraftlet goroutine is stuck in a panic"
+                    exit 1
+                  fi
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 3

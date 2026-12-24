@@ -19,8 +19,9 @@ import (
 // watch of provider Pods (they live on the Kraftlet virtual node, so
 // node-scoping cannot apply); and namespace -> decoded Milo project id, from
 // a cluster-wide watch of Namespaces — the project a Pod belongs to is not
-// derivable from the Pod alone. Blocks until ctx is done.
-func watchCluster(ctx context.Context, clientset kubernetes.Interface, pods *podIndex, namespaces *namespaceIndex) {
+// derivable from the Pod alone. The same Pod watch feeds runtime, which
+// follows the ukp-runtime pod on this node. Blocks until ctx is done.
+func watchCluster(ctx context.Context, clientset kubernetes.Interface, pods *podIndex, namespaces *namespaceIndex, runtime *runtimeTracker) {
 	factory := informers.NewSharedInformerFactory(clientset, 30*time.Second)
 	podInformer := factory.Core().V1().Pods().Informer()
 	nsInformer := factory.Core().V1().Namespaces().Informer()
@@ -39,9 +40,18 @@ func watchCluster(ctx context.Context, clientset kubernetes.Interface, pods *pod
 	}
 
 	_, err := podInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj any) { pods.upsert(toPod(obj)) },
-		UpdateFunc: func(_, newObj any) { pods.upsert(toPod(newObj)) },
-		DeleteFunc: func(obj any) { pods.delete(toPod(obj)) },
+		AddFunc: func(obj any) {
+			pods.upsert(toPod(obj))
+			runtime.upsert(toPod(obj))
+		},
+		UpdateFunc: func(_, newObj any) {
+			pods.upsert(toPod(newObj))
+			runtime.upsert(toPod(newObj))
+		},
+		DeleteFunc: func(obj any) {
+			pods.delete(toPod(obj))
+			runtime.delete(toPod(obj))
+		},
 	})
 	if err != nil {
 		log.Fatalf("podwatch fatal=add_event_handler err=%v", err)
@@ -62,6 +72,7 @@ func watchCluster(ctx context.Context, clientset kubernetes.Interface, pods *pod
 			log.Printf("podwatch warn=cache_sync_aborted")
 			return
 		}
+		runtime.markSynced()
 		log.Printf("podwatch synced indexed_instances=%d indexed_projects=%d", pods.len(), namespaces.len())
 	}()
 

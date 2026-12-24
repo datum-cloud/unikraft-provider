@@ -6,13 +6,13 @@
 #
 # NOTE: a strategic-merge patch on a plain list (no merge key) replaces the
 # whole list, not just the one entry being changed — this must be kept in
-# sync with the base's full args list (daemonset.yaml), or new flags added
-# there silently vanish here and the binary falls back to its own defaults
-# instead of the explicit config every other flag gets.
+# sync with the base's full args list (state-projector-daemonset.yaml), or
+# new flags added there silently vanish here and the binary falls back to its
+# own defaults instead of the explicit config every other flag gets.
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: ukp-runtime
+  name: ukp-state-projector
 spec:
   template:
     spec:

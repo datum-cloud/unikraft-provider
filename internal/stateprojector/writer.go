@@ -4,13 +4,16 @@
 package stateprojector
 
 import (
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -41,27 +44,87 @@ type outputWriter struct {
 	path            string
 	rotateSizeBytes int64
 	rotateMaxAge    time.Duration
-	stats           *stats
+	// rotateMaxFiles caps how many rotated files are kept, whatever their
+	// age. 0 keeps them all until rotateMaxAge.
+	rotateMaxFiles int
+	stats          *stats
 }
 
 func newOutputWriter(path string, rotateSizeBytes int64, rotateMaxAge time.Duration, stats *stats) *outputWriter {
 	return &outputWriter{path: path, rotateSizeBytes: rotateSizeBytes, rotateMaxAge: rotateMaxAge, stats: stats}
 }
 
-func (w *outputWriter) append(rec record) error {
-	f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+// append writes recs as one JSON line each, in a single write. A record
+// whose id is already among the last lines of the file is skipped, so a
+// batch retried after a failed or cut-short write, or appended again after a
+// restart, adds only what is missing. Only this projector appends, and it
+// rotates the file only once the checkpoint no longer lists anything it
+// wrote, so an earlier attempt is always at the end of the current file. If that attempt was cut short
+// mid-line, a newline goes first, so the cut line cannot swallow the next
+// record.
+func (w *outputWriter) append(recs ...record) error {
+	f, err := os.OpenFile(w.path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	b, err := json.Marshal(rec)
+	defer func() { _ = f.Close() }()
+	tail, err := readTail(f, 64*1024+int64(len(recs))*1024)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	seen := recordIDs(tail)
+
+	var buf []byte
+	for _, rec := range recs {
+		if seen[rec.ID] {
+			log.Printf("record skip reason=already_written id=%s uuid=%s", rec.ID, rec.UUID)
+			continue
+		}
+		b, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		buf = append(append(buf, b...), '\n')
+	}
+	if len(buf) == 0 {
+		return nil
+	}
+	if len(tail) > 0 && tail[len(tail)-1] != '\n' {
+		buf = append([]byte{'\n'}, buf...)
+	}
+	if _, err := f.Write(buf); err != nil {
 		return err
 	}
 	return f.Sync()
+}
+
+// readTail returns up to the last max bytes of f.
+func readTail(f *os.File, max int64) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	n := min(fi.Size(), max)
+	buf := make([]byte, n)
+	if _, err := f.ReadAt(buf, fi.Size()-n); err != nil && err != io.EOF {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// recordIDs returns the ids of the complete records in tail. The first line
+// may be cut by where the tail starts; it does not parse and is ignored.
+func recordIDs(tail []byte) map[string]bool {
+	ids := make(map[string]bool)
+	for line := range bytes.SplitSeq(tail, []byte{'\n'}) {
+		var r struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(line, &r) == nil && r.ID != "" {
+			ids[r.ID] = true
+		}
+	}
+	return ids
 }
 
 // rotateIfNeeded renames the output file once it reaches rotateSizeBytes, so
@@ -89,16 +152,21 @@ func (w *outputWriter) rotateIfNeeded() {
 	}
 	w.stats.rotations.Add(1)
 	log.Printf("rotate done from=%s to=%s size_bytes=%d threshold_bytes=%d", w.path, rotated, info.Size(), w.rotateSizeBytes)
+	w.cleanupOldRotations()
 }
 
-// cleanupOldRotations deletes rotated files older than rotateMaxAge. This is
-// a disk-safety backstop, not the primary cleanup path — the correct owner
-// of deletion is Vector, which alone knows a file was fully shipped
-// downstream. Age is read from the rotation timestamp embedded in the
+// cleanupOldRotations deletes rotated files older than rotateMaxAge, and the
+// oldest ones beyond rotateMaxFiles. The count is what bounds the space used:
+// where the output is on a tmpfs, every file kept is charged to this
+// container's memory, and age alone lets that grow with the node's traffic.
+//
+// The age limit is a disk-safety backstop, not the primary cleanup path. The
+// correct owner of deletion is Vector, which alone knows a file was fully
+// shipped downstream. Age is read from the rotation timestamp embedded in the
 // filename by rotateIfNeeded, not the file's mtime (which rename does not
 // update).
 func (w *outputWriter) cleanupOldRotations() {
-	if w.rotateMaxAge <= 0 {
+	if w.rotateMaxAge <= 0 && w.rotateMaxFiles <= 0 {
 		return
 	}
 	matches, err := filepath.Glob(w.path + ".*")
@@ -106,6 +174,11 @@ func (w *outputWriter) cleanupOldRotations() {
 		log.Printf("rotate cleanup_error err=%v", err)
 		return
 	}
+	type rotation struct {
+		path string
+		ts   int64
+	}
+	var kept []rotation
 	now := time.Now()
 	for _, f := range matches {
 		idx := strings.LastIndex(f, ".")
@@ -118,7 +191,8 @@ func (w *outputWriter) cleanupOldRotations() {
 			continue
 		}
 		age := now.Sub(time.Unix(ts, 0))
-		if age < w.rotateMaxAge {
+		if w.rotateMaxAge <= 0 || age < w.rotateMaxAge {
+			kept = append(kept, rotation{path: f, ts: ts})
 			continue
 		}
 		if err := os.Remove(f); err != nil {
@@ -127,5 +201,17 @@ func (w *outputWriter) cleanupOldRotations() {
 		}
 		w.stats.rotationDeletes.Add(1)
 		log.Printf("rotate deleted reason=age_backstop path=%s age=%s max_age=%s", f, age.Round(time.Second), w.rotateMaxAge)
+	}
+	if w.rotateMaxFiles <= 0 || len(kept) <= w.rotateMaxFiles {
+		return
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].ts < kept[j].ts })
+	for _, r := range kept[:len(kept)-w.rotateMaxFiles] {
+		if err := os.Remove(r.path); err != nil {
+			log.Printf("rotate delete_error path=%s err=%v", r.path, err)
+			continue
+		}
+		w.stats.rotationDeletes.Add(1)
+		log.Printf("rotate deleted reason=max_files path=%s max_files=%d", r.path, w.rotateMaxFiles)
 	}
 }

@@ -20,7 +20,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -96,12 +98,35 @@ type InstanceReconciler struct {
 //
 // Which Instances reach here is decided by the cache's runtime class field
 // selector, so the API server never delivers another provider's Instance.
-func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	logger := log.FromContext(ctx)
+	start := time.Now()
 
 	logger.Info("reconciling instance", "name", req.Name, "namespace", req.Namespace)
 
+	// Emit one context-rich event per reconcile on the way out, recording how
+	// the reconcile ended and how long it took. controller-runtime logs a
+	// reconcile error and a requeue but nothing on the success path, so without
+	// this there is no outcome, duration, or observed generation to correlate
+	// against an Instance that never becomes ready.
 	var instance computev1alpha.Instance
+	defer func() {
+		fields := []any{
+			"name", req.Name,
+			"namespace", req.Namespace,
+			"outcome", reconcileOutcome(result, retErr),
+			"duration", time.Since(start),
+		}
+		if instance.Name != "" {
+			fields = append(fields, "generation", instance.Generation)
+		}
+		if retErr != nil {
+			logger.Error(retErr, "instance reconcile finished", fields...)
+			return
+		}
+		logger.Info("instance reconcile finished", fields...)
+	}()
+
 	if err := r.Get(ctx, req.NamespacedName, &instance); err != nil {
 		if apierrors.IsNotFound(err) {
 			logger.Info("instance not found, may have been deleted")
@@ -154,6 +179,19 @@ func (r *InstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	return r.reconcileSandboxContainers(ctx, &instance)
+}
+
+// reconcileOutcome labels how a Reconcile call ended, for the per-reconcile
+// completion event.
+func reconcileOutcome(result ctrl.Result, err error) string {
+	switch {
+	case err != nil:
+		return "error"
+	case result.RequeueAfter > 0 || result.Requeue: //nolint:staticcheck // callers still set Requeue
+		return "requeue"
+	default:
+		return "success"
+	}
 }
 
 // handleDeletion tears down the backing Pod and Service for a deleting Instance
@@ -288,7 +326,7 @@ func (r *InstanceReconciler) reconcileSandboxContainers(
 		// config rather than letting it flow through from the Instance, so a
 		// tenant can't enable or disable it by setting the annotation
 		// themselves.
-		if r.Config != nil && r.Config.DownstreamResourceManagement.EnableCNI {
+		if r.Config != nil && ptr.Deref(r.Config.DownstreamResourceManagement.EnableCNI, true) {
 			instancePod.Annotations[ukcCniEnabledAnnotation] = "true"
 		} else {
 			delete(instancePod.Annotations, ukcCniEnabledAnnotation)
@@ -358,6 +396,17 @@ func (r *InstanceReconciler) reconcileSandboxContainers(
 		"message", instancePod.Status.Message,
 	)
 
+	// The Owns(Pod) watch reconciles again once the deleted Pod is gone, which
+	// recreates it and refreshes the Instance status. The requeue is a backstop
+	// in case that event is missed.
+	deleted, wait, err := r.recoverInstancePod(ctx, instancePod)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if deleted {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+
 	if err := r.reconcileInstanceService(ctx, instance); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile service for instance %s: %w", instance.Name, err)
 	}
@@ -369,7 +418,7 @@ func (r *InstanceReconciler) reconcileSandboxContainers(
 		return ctrl.Result{}, fmt.Errorf("failed to sync instance power state: %w", err)
 	}
 
-	return ctrl.Result{}, nil
+	return recoveryResult(wait), nil
 }
 
 // buildPodSpecFromContainers translates an Instance's sandbox spec into a
@@ -388,6 +437,29 @@ func (r *InstanceReconciler) reconcileSandboxContainers(
 // Volume and env references (ConfigMap/Secret names) are resolved at mount time
 // by kraftlet using its own node/kubelet identity. The provider only references
 // them by name in the Pod spec; no data is read or mirrored by the provider.
+//
+// instanceTypeReaderFromClient returns an instanceTypeReader backed by a live
+// client Get, the way the provider reads the InstanceType objects the compute
+// control plane projects into the cell that hosts the instance being sized.
+// A NotFound is reported as (nil, nil) so sizing falls through to the
+// hardcoded catalog, and so is a cluster that does not serve the InstanceType
+// kind at all (its CRD not installed yet): refusing there would fail every
+// Pod build rather than size it from the catalog. Any other error propagates
+// so the reconcile retries.
+func instanceTypeReaderFromClient(c client.Client) instanceTypeReader {
+	return func(ctx context.Context, name string) (*computev1alpha.InstanceType, error) {
+		var t computev1alpha.InstanceType
+		err := c.Get(ctx, types.NamespacedName{Name: name}, &t)
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &t, nil
+	}
+}
+
 func (r *InstanceReconciler) buildPodSpecFromContainers(
 	ctx context.Context,
 	instance *computev1alpha.Instance,
@@ -433,6 +505,11 @@ func (r *InstanceReconciler) buildPodSpecFromContainers(
 			imagePullSecrets = append(imagePullSecrets, core.LocalObjectReference{Name: ref.Name})
 		}
 	}
+
+	// Read instanceType sizing from the live catalog so the Pod is programmed at
+	// the same footprint the compute controller claimed against. The reader is
+	// built once for the whole Pod rather than per container.
+	readInstanceType := instanceTypeReaderFromClient(r.Client)
 
 	containers := make([]core.Container, 0, len(sandboxContainers))
 	for i := range sandboxContainers {
@@ -486,9 +563,12 @@ func (r *InstanceReconciler) buildPodSpecFromContainers(
 		}
 
 		// Resolve CPU and memory from the container spec or the instanceType
-		// catalog. Using requests == limits ensures kraftlet sees a guaranteed
-		// QoS class and the Pod's resource footprint matches what quota claimed.
-		cpuMillicores, memoryMB := resolveContainerResources(instance, sc)
+		// catalog. The Pod's limits are set so the resource footprint matches
+		// what quota claimed. Requests are set to zero so scheduling is unchanged.
+		cpuMillicores, memoryMB, rerr := resolveContainerResources(ctx, instance, sc, readInstanceType)
+		if rerr != nil {
+			return core.PodSpec{}, fmt.Errorf("resolving resources for container %q: %w", sc.Name, rerr)
+		}
 		memQ := *resource.NewQuantity(memoryMB*1024*1024, resource.BinarySI)
 		resourceList := core.ResourceList{
 			core.ResourceMemory: memQ,
@@ -497,7 +577,7 @@ func (r *InstanceReconciler) buildPodSpecFromContainers(
 			resourceList[core.ResourceCPU] = *resource.NewMilliQuantity(cpuMillicores, resource.DecimalSI)
 		}
 		resources := core.ResourceRequirements{
-			Requests: resourceList.DeepCopy(),
+			Requests: zeroSchedulerRequests(resourceList),
 			Limits:   resourceList,
 		}
 
@@ -563,14 +643,40 @@ func (r *InstanceReconciler) buildPodSpecFromContainers(
 		// projection of the default ServiceAccount token so no credential is
 		// mounted into the instance Pod (the apiserver still assigns the default
 		// SA identity, but without a token it cannot authenticate).
-		AutomountServiceAccountToken: ptr.To(false),
-		EnableServiceLinks:           ptr.To(false),
-		RestartPolicy:                core.RestartPolicyAlways,
-		NodeSelector:                 nodeSelector,
-		Tolerations:                  tolerations,
+		AutomountServiceAccountToken:  ptr.To(false),
+		EnableServiceLinks:            ptr.To(false),
+		RestartPolicy:                 core.RestartPolicyAlways,
+		NodeSelector:                  nodeSelector,
+		Tolerations:                   tolerations,
+		TerminationGracePeriodSeconds: instance.Spec.Runtime.TerminationGracePeriodSeconds,
+	}
+
+	// Resolver choice is a platform decision made at deployment time. Policy
+	// None makes the listed nameservers the guest's only resolvers instead of
+	// appending them to a cluster default. Unset leaves both fields empty so
+	// the runtime keeps handing the guest its own default resolver.
+	if dns := r.instanceDNS(); dns != nil {
+		spec.DNSPolicy = core.DNSNone
+		spec.DNSConfig = &core.PodDNSConfig{
+			Nameservers: append([]string(nil), dns.Nameservers...),
+			Searches:    append([]string(nil), dns.Searches...),
+		}
 	}
 
 	return spec, nil
+}
+
+// instanceDNS returns the deployment-time resolver configuration, or nil when
+// none is set or it names no resolver.
+func (r *InstanceReconciler) instanceDNS() *config.InstanceDNSConfig {
+	if r.Config == nil {
+		return nil
+	}
+	dns := r.Config.DownstreamResourceManagement.InstanceDNS
+	if dns == nil || len(dns.Nameservers) == 0 {
+		return nil
+	}
+	return dns
 }
 
 func (r *InstanceReconciler) reconcileInstanceService(
@@ -722,33 +828,66 @@ func (r *InstanceReconciler) syncInstancePowerState(
 		programmedCondition.Message = "Instance is terminating"
 
 	default:
+		// The runtime retries a failing container indefinitely or fails the pod
+		// outright; report both as a start failure. Log raw state only when
+		// the reason changes.
+		failureReason, failureMessage, failing := containerStartFailure(instance, instancePod)
+		previous := meta.FindStatusCondition(instance.Status.Conditions, computev1alpha.InstanceAvailable)
+		if failing && (previous == nil || previous.Reason != failureReason) {
+			for _, cs := range instancePod.Status.ContainerStatuses {
+				if cs.State.Waiting != nil {
+					logger.Info("container waiting",
+						"container", cs.Name,
+						"k8sReason", cs.State.Waiting.Reason,
+						"k8sMessage", cs.State.Waiting.Message,
+					)
+				}
+				if cs.State.Terminated != nil {
+					logger.Info("container terminated",
+						"container", cs.Name,
+						"k8sReason", cs.State.Terminated.Reason,
+						"k8sMessage", cs.State.Terminated.Message,
+					)
+				}
+			}
+		}
+
+		// Compute tracks rollouts by ObservedTemplateHash; a running pod was
+		// built from this template even if its container crashes.
+		if instancePod.Status.Phase == core.PodRunning && instance.Spec.Controller != nil {
+			if instance.Status.Controller == nil {
+				instance.Status.Controller = &computev1alpha.InstanceControllerStatus{}
+			}
+			if instance.Status.Controller.ObservedTemplateHash != instance.Spec.Controller.TemplateHash {
+				instance.Status.Controller.ObservedTemplateHash = instance.Spec.Controller.TemplateHash
+				statusChanged = true
+			}
+		}
+
 		// Derive running and programmed conditions from the underlying runtime phase.
-		// Programmed=True means the instance has been accepted and is running;
-		// it transitions to False only on terminal failures.
-		switch instancePod.Status.Phase {
-		case core.PodRunning:
+		// A crash loop stays Programmed=True: the platform did start it.
+		switch phase := instancePod.Status.Phase; {
+		case failing && phase != core.PodSucceeded:
+			availableCondition.Status = metav1.ConditionFalse
+			availableCondition.Reason = failureReason
+			availableCondition.Message = failureMessage
+			if failureReason == computev1alpha.InstanceProgrammedReasonInstanceCrashing {
+				programmedCondition.Status = metav1.ConditionTrue
+				programmedCondition.Reason = computev1alpha.InstanceProgrammedReasonProgrammed
+				programmedCondition.Message = "Instance has been programmed"
+			} else {
+				programmedCondition.Status = metav1.ConditionFalse
+				programmedCondition.Reason = failureReason
+				programmedCondition.Message = failureMessage
+			}
+		case phase == core.PodRunning:
 			availableCondition.Status = metav1.ConditionTrue
 			availableCondition.Reason = computev1alpha.InstanceAvailableReasonAvailable
 			availableCondition.Message = "Instance is available"
 			programmedCondition.Status = metav1.ConditionTrue
 			programmedCondition.Reason = computev1alpha.InstanceProgrammedReasonProgrammed
 			programmedCondition.Message = "Instance is available"
-
-			// The instance has been programmed, so record the template hash the
-			// provider acted on. Compute counts an instance toward its current
-			// replicas only when ObservedTemplateHash matches the desired hash
-			// it stamped on Spec.Controller.TemplateHash, so echo that value
-			// back to keep rolling-update/template-version tracking accurate.
-			if instance.Spec.Controller != nil {
-				if instance.Status.Controller == nil {
-					instance.Status.Controller = &computev1alpha.InstanceControllerStatus{}
-				}
-				if instance.Status.Controller.ObservedTemplateHash != instance.Spec.Controller.TemplateHash {
-					instance.Status.Controller.ObservedTemplateHash = instance.Spec.Controller.TemplateHash
-					statusChanged = true
-				}
-			}
-		case core.PodPending:
+		case phase == core.PodPending:
 			availableCondition.Status = metav1.ConditionUnknown
 			availableCondition.Reason = "Provisioning"
 			availableCondition.Message = "Instance is provisioning"
@@ -768,14 +907,14 @@ func (r *InstanceReconciler) syncInstancePowerState(
 			programmedCondition.Status = metav1.ConditionUnknown
 			programmedCondition.Reason = computev1alpha.InstanceProgrammedReasonProgrammingInProgress
 			programmedCondition.Message = availableCondition.Message
-		case core.PodSucceeded:
+		case phase == core.PodSucceeded:
 			availableCondition.Status = metav1.ConditionFalse
 			availableCondition.Reason = computev1alpha.InstanceAvailableReasonStopping
 			availableCondition.Message = "Instance has stopped"
 			programmedCondition.Status = metav1.ConditionFalse
 			programmedCondition.Reason = computev1alpha.InstanceAvailableReasonStopping
 			programmedCondition.Message = "Instance has stopped"
-		case core.PodFailed:
+		case phase == core.PodFailed:
 			availableCondition.Status = metav1.ConditionFalse
 			availableCondition.Reason = "Failed"
 			availableCondition.Message = instancePod.Status.Message
@@ -804,7 +943,7 @@ func (r *InstanceReconciler) syncInstancePowerState(
 			networkIP = instancePod.Status.PodIPs[0].IP
 		}
 
-		serviceFqdns := extractServiceFqdnsFromPod(instance, instancePod)
+		serviceFqdns := extractServiceFqdnsFromPod(ctx, instance, instancePod)
 
 		desiredInterfaces := buildNetworkInterfaceStatus(networkIP, serviceFqdns)
 		if !networkInterfacesEqual(instance.Status.NetworkInterfaces, desiredInterfaces) {
@@ -859,7 +998,7 @@ type podFqdns map[string]struct {
 	ServiceFqdn string `json:"serviceFqdn"`
 }
 
-func extractServiceFqdnsFromPod(instance *computev1alpha.Instance, pod *core.Pod) []string {
+func extractServiceFqdnsFromPod(ctx context.Context, instance *computev1alpha.Instance, pod *core.Pod) []string {
 	if pod == nil {
 		return nil
 	}
@@ -870,6 +1009,15 @@ func extractServiceFqdnsFromPod(instance *computev1alpha.Instance, pod *core.Pod
 
 	var fqdns podFqdns
 	if err := json.Unmarshal([]byte(raw), &fqdns); err != nil {
+		// The annotation is written by kraftlet. If it cannot be parsed the
+		// Instance keeps no external addresses; record the failure instead of
+		// dropping it silently, so a missing address points at the annotation.
+		log.FromContext(ctx).Error(err, "ignoring unparseable instance fqdn annotation; instance will have no external addresses",
+			"pod", pod.Name,
+			"namespace", pod.Namespace,
+			"annotation", ukcInstanceFqdnsAnnotation,
+			"value", raw,
+		)
 		return nil
 	}
 
@@ -984,7 +1132,16 @@ func (r *InstanceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&computev1alpha.Instance{}).
 		Owns(&core.Pod{}).
 		Owns(&core.Service{}).
+		Watches(&core.Node{}, r.hostRebootHandler(), builder.WithPredicates(hostBootIDChanged)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 5}).
 		Named("instance").
 		Complete(r)
+}
+
+func zeroSchedulerRequests(limits core.ResourceList) core.ResourceList {
+	requests := make(core.ResourceList, len(limits))
+	for name := range limits {
+		requests[name] = resource.MustParse("0")
+	}
+	return requests
 }

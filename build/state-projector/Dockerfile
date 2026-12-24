@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1
 # The per-second billing state-projector: a small node agent that turns the
 # runtime's vm.state_change lifecycle stream into project-attributed usage
-# windows for the edge Vector agent to meter. Builds the static sidecar binary
-# from this repo and runs it as root — like the other ukp-runtime node
-# containers, it writes to root-owned hostPaths (/var/run/ukp).
+# windows for the edge Vector agent to meter. Builds the static binary from
+# this repo and runs it as root, because it writes to a root-owned hostPath
+# (/var/run/ukp) that the ukp-runtime containers share.
 #
 # Build:
 #   docker build -t ukp-state-projector:TAG build/state-projector/
-FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -27,7 +27,7 @@ RUN --mount=type=cache,target=/go/pkg/mod/ \
 # distroless/static, run as root: like the other ukp-runtime node containers,
 # the projector must write the root-owned ukp-run hostPath (/var/run/ukp) where
 # the usage stream lives and read the root-owned ukp-data hostPath.
-FROM gcr.io/distroless/static
+FROM gcr.io/distroless/static@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
 WORKDIR /
 COPY --from=builder /workspace/state-projector .
 USER 0:0

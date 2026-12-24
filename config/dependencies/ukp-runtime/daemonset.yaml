@@ -1,5 +1,5 @@
 # Unikraft runtime (ukp) as a node component, minimal profile:
-# netsetup (init) + ukpd + agent. Ingress and network policy are owned by
+# ukpd + agent. Ingress and network policy are owned by
 # the platform; the vendor firewall/proxy/certificate stack is not
 # deployed. See docs/enhancements/containerized-unikraft-runtime/.
 apiVersion: apps/v1
@@ -26,8 +26,12 @@ spec:
       # pulls ukpd's :45233 endpoints directly), not by annotation-based
       # discovery — so no prometheus.io/scrape annotations here.
     spec:
-      # Service account for the state-projector sidecar's pod-read RBAC (it
-      # correlates guest IPs -> provider Pods to attribute usage to a project).
+      # The state-projector, which uses this account's pod-read RBAC, runs in
+      # its own DaemonSet (state-projector-daemonset.yaml), so a new
+      # state-projector image does not replace this pod. Every change to this
+      # pod template replaces the pod on each compute node and kills the
+      # guests that are awake there; see the README section "Releases restart
+      # the runtime only when it changes".
       serviceAccountName: ukp-runtime
       hostNetwork: true
       hostIPC: true
@@ -60,18 +64,6 @@ spec:
       # taint that keeps ordinary workloads off these privileged KVM hosts.
       tolerations:
         - operator: Exists
-      initContainers:
-        - name: netsetup
-          image: ghcr.io/datum-cloud/ukp-runtime:latest
-          imagePullPolicy: IfNotPresent
-          command: ["/usr/lib/ukp/networking/netsetup", "start"]
-          securityContext:
-            privileged: true
-          volumeMounts:
-            - name: ukp-conf
-              mountPath: /etc/ukp.conf
-              subPath: ukp.conf
-              readOnly: true
       containers:
         - name: ukpd
           image: ghcr.io/datum-cloud/ukp-runtime:latest
@@ -136,6 +128,15 @@ spec:
           command: ["/usr/local/bin/coredns-redirect.sh"]
           securityContext:
             privileged: true
+          env:
+            # Deployment-time override for where guest lookups outside the
+            # internal zone are forwarded. Empty defers to ukp.conf's
+            # UKP_DNS_UPSTREAM (Talos hostDNS). Set it per cluster with a
+            # strategic-merge patch on this container, as a space-separated
+            # list of CoreDNS forward upstreams, IPv4 or IPv6, e.g.
+            # "[2606:4700:4700::1111]:53 [2001:4860:4860::8888]:53".
+            - name: UKP_DNS_UPSTREAM
+              value: ""
           volumeMounts:
             - name: ukp-data
               mountPath: /var/lib/ukp
@@ -173,51 +174,32 @@ spec:
             - name: host-machine-id
               mountPath: /var/lib/dbus/machine-id
               readOnly: true
-        # Per-second usage billing: tails the vm.state_change file sink,
-        # attributes each instance to its project (via the provider Pod whose
-        # container status containerID matches the ukpd instance uuid), and
-        # appends windowed usage JSONL to /var/run/ukp/vm-state.usage for the
-        # edge billing-usage-collector Vector agent to tail. See
-        # docs/enhancements/per-second-usage-billing/.
-        - name: state-projector
-          image: ghcr.io/datum-cloud/ukp-state-projector:latest
+        # Exposes ukpd's metrics socket (TCP dropped in 0.16) on the node's
+        # :45233 for the collectors. ukpd still checks the token.
+        - name: metrics-bridge
+          image: alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e
           imagePullPolicy: IfNotPresent
-          # Verbose while per-second billing is being validated: -debug adds a
-          # line per event, per attribution and per pod-index change, on top of
-          # the always-on window/record lines and the stats heartbeat. Drop that
-          # arg once the pipeline is trusted — on a busy node it is chatty.
           args:
-            - -events-path=/var/run/ukp/vm-state.events
-            - -output=/var/run/ukp/vm-state.usage
-            - -stats-interval=1m
-            - -debug=true
-            # The output file lives on ukp-run, a hostPath ukpd also depends
-            # on — left unbounded it can fill that volume. state-projector
-            # rotates by rename (safe for anything already tailing the file,
-            # see README "Rotation") once it hits 64MB; -rotate-max-age is a
-            # disk-safety backstop, not the primary cleanup path — that's
-            # Vector's job, once it exists, since only it knows a file was
-            # fully shipped.
-            - -rotate-size-mb=64
-            - -rotate-max-age=48h
+            - TCP-LISTEN:45233,fork,reuseaddr
+            - UNIX-CONNECT:/var/run/ukp/ukpd-metrics.api
+          # Peaks at ~2.6 MiB under 50 concurrent scrapes.
           resources:
             requests:
-              cpu: 10m
-              memory: 32Mi
+              cpu: 5m
+              memory: 8Mi
             limits:
-              cpu: 200m
-              memory: 256Mi
+              memory: 32Mi
+          # Root only to reach the root-owned socket; no caps, read-only mounts.
           securityContext:
-            privileged: true
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
-            # Tails /run/ukp/vm-state.events (ukpd's file-type log sink) and
-            # appends enriched usage to /run/ukp/vm-state.usage (== both
-            # under /var/run/ukp in-container). No longer mounts ukp-data:
-            # attribution now joins on the ukpd instance uuid via the
-            # provider Pod's container status containerID (see
-            # internal/stateprojector/pod_index.go's resolve()), not vmm.json.
             - name: ukp-run
               mountPath: /var/run/ukp
+              readOnly: true
       volumes:
         # Persistent runtime data lives on the node's XFS-quota UserVolume,
         # which Talos mounts at /var/mnt/ukp (the default /var is not a
