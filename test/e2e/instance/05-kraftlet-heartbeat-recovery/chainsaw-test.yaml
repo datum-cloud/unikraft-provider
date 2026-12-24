@@ -1,0 +1,80 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kraftlet-heartbeat-recovery
+spec:
+  # A dial timeout to the API server can panic kraftlet's node status loop
+  # without ending the process, so the virtual node stays NotReady until
+  # kraftlet restarts. The panic depends on which of two equivalent timeout
+  # errors Go returns, so the test does not require a restart. It asserts the
+  # outcome: the node returns to Ready and the guest is never replaced.
+  description: Cut kraftlet off from the API server and assert the node recovers with its guest still running.
+  steps:
+    - name: start an Instance
+      try:
+        - apply:
+            file: instance.yaml
+        - assert:
+            resource:
+              apiVersion: compute.datumapis.com/v1alpha
+              kind: Instance
+              metadata:
+                name: e2e-heartbeat-recovery
+              status:
+                (conditions[?type == 'Available'] | [0].status): "True"
+    - name: cut the API server off and expect the node and guest to survive
+      try:
+        - script:
+            timeout: 300s
+            content: |
+              set -eu
+              KRAFTLET=$(kubectl -n unikraft-system get pod -l app.kubernetes.io/name=kraftlet -o jsonpath='{.items[0].metadata.name}')
+              HOST=$(kubectl -n unikraft-system get pod "$KRAFTLET" -o jsonpath='{.spec.nodeName}')
+              API=$(kubectl -n default get svc kubernetes -o jsonpath='{.spec.clusterIP}')
+              # kraftlet's image runs as this uid, in the host network namespace.
+              KRAFTLET_UID=10001
+
+              # Pod identity as Kubernetes sees it, and every VMM process with
+              # its start time as the host sees it.
+              guest() {
+                kubectl -n "$NAMESPACE" get pods -o jsonpath='{range .items[*]}{.metadata.uid} {.status.phase} {.status.containerStatuses[*].restartCount}{"\n"}{end}'
+                RUNTIME=$(kubectl -n unikraft-system get pod -l app=ukp-runtime -o jsonpath='{.items[0].metadata.name}')
+                kubectl -n unikraft-system exec "$RUNTIME" -c ukpd -- sh -c '
+                  for p in /proc/[0-9]*; do
+                    if [ "$(readlink "$p/exe")" = /usr/bin/firecracker ]; then
+                      echo "vmm ${p#/proc/} $(cut -d" " -f22 "$p/stat")"
+                    fi
+                  done'
+              }
+              rule() {
+                docker exec "$HOST" iptables -t mangle "$1" OUTPUT -d "$API" -p tcp --dport 443 \
+                  -m owner --uid-owner "$KRAFTLET_UID" -j DROP
+              }
+
+              BEFORE=$(guest)
+              echo "before: $BEFORE"
+              echo "$BEFORE" | grep -q '^vmm ' || { echo "no VMM process found"; exit 1; }
+
+              # Kraftlet posts node status every 60s and a dial gives up after
+              # 30s, so this covers at least one failed post.
+              rule -I
+              trap 'rule -D' EXIT
+              sleep 120
+              kubectl wait node "kraftlet-$HOST" --for=condition=Ready=Unknown --timeout=5s
+              rule -D
+              trap - EXIT
+
+              kubectl wait node "kraftlet-$HOST" --for=condition=Ready --timeout=90s
+              kubectl -n unikraft-system get pod "$KRAFTLET"
+
+              AFTER=$(guest)
+              echo "after: $AFTER"
+              [ "$BEFORE" = "$AFTER" ]
+      catch:
+        - script:
+            content: kubectl -n unikraft-system logs -l app.kubernetes.io/name=kraftlet --all-containers --tail=60 --previous
+        - describe:
+            apiVersion: v1
+            kind: Pod
+            namespace: unikraft-system
+            selector: app.kubernetes.io/name=kraftlet

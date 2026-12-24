@@ -98,6 +98,28 @@ while the garbage collector reaps each freshly created lease, so the host stays
 unschedulable until the DaemonSet is restarted. The value only has to be unique
 and stable per node — nothing resolves it against a cloud API.
 
+### Liveness probe
+
+A dial timeout to the API server can panic kraftlet's node status loop. The
+panicking goroutine then blocks in a deferred wait, so the process stays up and
+keeps syncing Pods, but the node never reports Ready again. Its Lease is still
+renewed, so Lease age does not show the fault.
+
+kraftlet's own HTTP endpoints require authentication, which rules out an
+`httpGet` probe. Instead `KRAFTLET_PPROF_ADDR` serves goroutine stacks on the
+host loopback, and the liveness probe fails when a goroutine stays inside
+`panic()` for three checks in a row. Every other outcome passes, including an
+unreachable API server or a kraftlet that no longer serves pprof.
+
+A restart replaces only the kraftlet container. Guests are processes of `ukpd`
+in the `ukp-runtime` Pod and keep running. The probe never contacts the API
+server. In an outage that triggers the panic, kraftlet restarts once, then waits
+for the API server to return.
+
+The probe covers this one fault. Remove it, together with
+`KRAFTLET_PPROF_ADDR`, once kraftlet ships with client-go 0.37 or later, where
+`retry.OnError` no longer turns a dial timeout into a nil error.
+
 ## Open items (before production)
 
 - **PVC watcher is OFF.** N independent kraftlets would run N cluster-wide
