@@ -113,8 +113,8 @@ unreachable API server or a kraftlet that no longer serves pprof.
 
 The pprof port has no authentication. Host processes and other `hostNetwork`
 Pods can read stacks, heap samples and execution traces from it, or start a CPU
-profile. From outside the host it takes `pods/portforward` access to such a Pod.
-It serves neither the environment nor the command line.
+profile. From outside the host it takes `pods/portforward` or `pods/exec` access
+to such a Pod. It serves neither the environment nor the command line.
 
 A restart replaces only the kraftlet container. Guests are processes of `ukpd`
 in the `ukp-runtime` Pod and keep running. The probe never contacts the API

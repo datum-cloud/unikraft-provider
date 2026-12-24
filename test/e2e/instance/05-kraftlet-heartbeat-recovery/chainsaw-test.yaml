@@ -10,18 +10,18 @@ spec:
   # outcome: the node returns to Ready and the guest is never replaced.
   description: Cut kraftlet off from the API server and assert the node recovers with its guest still running.
   steps:
-    - name: start an Instance
+    - name: start a guest that stays awake
       try:
         - apply:
-            file: instance.yaml
+            file: pod.yaml
         - assert:
             resource:
-              apiVersion: compute.datumapis.com/v1alpha
-              kind: Instance
+              apiVersion: v1
+              kind: Pod
               metadata:
                 name: e2e-heartbeat-recovery
               status:
-                (conditions[?type == 'Available'] | [0].status): "True"
+                phase: Running
     - name: cut the API server off and expect the node and guest to survive
       try:
         - script:
@@ -51,9 +51,8 @@ spec:
                   -m owner --uid-owner "$KRAFTLET_UID" -j DROP
               }
 
-              # The Instance turns Available while ukpd still pulls its image,
-              # so wait for the VMM process itself. Exactly one, so that a guest
-              # of an earlier test that is still exiting is not counted.
+              # Wait for exactly one VMM process. The Pod can report Running before
+              # its VMM starts, and a guest of an earlier test may still be exiting.
               for _ in $(seq 30); do
                 BEFORE=$(guest)
                 VMMS=$(echo "$BEFORE" | grep -c '^vmm ' || true)
@@ -71,7 +70,8 @@ spec:
               kubectl -n unikraft-system exec "$KRAFTLET" -- timeout 5 bash -c '
                 exec 3<>"/dev/tcp/${KRAFTLET_PPROF_ADDR/://}"
                 printf "GET /debug/pprof/goroutine?debug=2 HTTP/1.0\r\n\r\n" >&3
-                grep "NodeController).Run" <&3' | head -1 | grep -q .
+                grep -m1 "NodeController).Run" <&3' ||
+                { echo "the probe cannot read kraftlet's goroutine stacks"; exit 1; }
 
               restarts() {
                 kubectl -n unikraft-system get pod "$KRAFTLET" -o jsonpath='{.status.containerStatuses[0].restartCount}'
