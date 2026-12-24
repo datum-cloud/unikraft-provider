@@ -25,7 +25,7 @@ spec:
     - name: cut the API server off and expect the node and guest to survive
       try:
         - script:
-            timeout: 300s
+            timeout: 360s
             content: |
               set -eu
               KRAFTLET=$(kubectl -n unikraft-system get pod -l app.kubernetes.io/name=kraftlet -o jsonpath='{.items[0].metadata.name}')
@@ -36,9 +36,9 @@ spec:
 
               # Pod identity as Kubernetes sees it, and every VMM process with
               # its start time as the host sees it.
+              RUNTIME=$(kubectl -n unikraft-system get pod -l app=ukp-runtime -o jsonpath='{.items[0].metadata.name}')
               guest() {
                 kubectl -n "$NAMESPACE" get pods -o jsonpath='{range .items[*]}{.metadata.uid} {.status.phase} {.status.containerStatuses[*].restartCount}{"\n"}{end}'
-                RUNTIME=$(kubectl -n unikraft-system get pod -l app=ukp-runtime -o jsonpath='{.items[0].metadata.name}')
                 kubectl -n unikraft-system exec "$RUNTIME" -c ukpd -- sh -c '
                   for p in /proc/[0-9]*; do
                     if [ "$(readlink "$p/exe")" = /usr/bin/firecracker ]; then
@@ -51,9 +51,28 @@ spec:
                   -m owner --uid-owner "$KRAFTLET_UID" -j DROP
               }
 
-              BEFORE=$(guest)
+              # The Instance turns Available while ukpd still pulls its image,
+              # so wait for the VMM process itself.
+              for _ in $(seq 30); do
+                BEFORE=$(guest)
+                case "$BEFORE" in *vmm\ *) break ;; esac
+                sleep 2
+              done
               echo "before: $BEFORE"
-              echo "$BEFORE" | grep -q '^vmm ' || { echo "no VMM process found"; exit 1; }
+              case "$BEFORE" in
+                *vmm\ *) ;;
+                *)
+                  echo "no VMM process found, ukpd container runs:"
+                  kubectl -n unikraft-system exec "$RUNTIME" -c ukpd -- sh -c 'ls -l /proc/[0-9]*/exe'
+                  exit 1
+                  ;;
+              esac
+
+              # The probe passes when it cannot read stacks, so prove it can.
+              kubectl -n unikraft-system exec "$KRAFTLET" -- timeout 5 bash -c '
+                exec 3<>"/dev/tcp/${KRAFTLET_PPROF_ADDR/://}"
+                printf "GET /debug/pprof/goroutine?debug=2 HTTP/1.0\r\n\r\n" >&3
+                grep "NodeController).Run" <&3' | head -1 | grep -q .
 
               # Kraftlet posts node status every 60s and a dial gives up after
               # 30s, so this covers at least one failed post.
