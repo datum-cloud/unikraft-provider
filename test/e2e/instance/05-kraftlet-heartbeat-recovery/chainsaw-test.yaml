@@ -52,27 +52,31 @@ spec:
               }
 
               # The Instance turns Available while ukpd still pulls its image,
-              # so wait for the VMM process itself.
+              # so wait for the VMM process itself. Exactly one, so that a guest
+              # of an earlier test that is still exiting is not counted.
               for _ in $(seq 30); do
                 BEFORE=$(guest)
-                case "$BEFORE" in *vmm\ *) break ;; esac
+                VMMS=$(echo "$BEFORE" | grep -c '^vmm ' || true)
+                [ "$VMMS" = 1 ] && break
                 sleep 2
               done
               echo "before: $BEFORE"
-              case "$BEFORE" in
-                *vmm\ *) ;;
-                *)
-                  echo "no VMM process found, ukpd container runs:"
-                  kubectl -n unikraft-system exec "$RUNTIME" -c ukpd -- sh -c 'ls -l /proc/[0-9]*/exe'
-                  exit 1
-                  ;;
-              esac
+              if [ "$VMMS" != 1 ]; then
+                echo "expected one VMM process, ukpd container runs:"
+                kubectl -n unikraft-system exec "$RUNTIME" -c ukpd -- sh -c 'ls -l /proc/[0-9]*/exe'
+                exit 1
+              fi
 
               # The probe passes when it cannot read stacks, so prove it can.
               kubectl -n unikraft-system exec "$KRAFTLET" -- timeout 5 bash -c '
                 exec 3<>"/dev/tcp/${KRAFTLET_PPROF_ADDR/://}"
                 printf "GET /debug/pprof/goroutine?debug=2 HTTP/1.0\r\n\r\n" >&3
                 grep "NodeController).Run" <&3' | head -1 | grep -q .
+
+              restarts() {
+                kubectl -n unikraft-system get pod "$KRAFTLET" -o jsonpath='{.status.containerStatuses[0].restartCount}'
+              }
+              RESTARTS_BEFORE=$(restarts)
 
               # Kraftlet posts node status every 60s and a dial gives up after
               # 30s, so this covers at least one failed post.
@@ -84,7 +88,9 @@ spec:
               trap - EXIT
 
               kubectl wait node "kraftlet-$HOST" --for=condition=Ready --timeout=90s
-              kubectl -n unikraft-system get pod "$KRAFTLET"
+              RESTARTS=$(restarts)
+              echo "kraftlet restarts: $RESTARTS_BEFORE before, $RESTARTS after"
+              [ "$RESTARTS" -le $((RESTARTS_BEFORE + 1)) ]
 
               AFTER=$(guest)
               echo "after: $AFTER"
