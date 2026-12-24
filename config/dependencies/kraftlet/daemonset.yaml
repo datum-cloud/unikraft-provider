@@ -127,3 +127,27 @@ spec:
               value: "true"
             - name: KRAFTLET_PROBE_LINK_LOCAL
               value: "true"
+            # Loopback only. The liveness probe reads goroutine stacks from it.
+            - name: KRAFTLET_PPROF_ADDR
+              value: "127.0.0.1:10252"
+          # Restarts a kraftlet whose node heartbeat died in a swallowed panic.
+          # Healthy unless the dump shows such a panic, so a closed port, a slow
+          # answer or an unreachable API server never causes a restart. See the
+          # README section "Liveness probe".
+          livenessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  if timeout 5 bash -c '
+                    exec 3<>"/dev/tcp/${KRAFTLET_PPROF_ADDR/://}" || exit 1
+                    printf "GET /debug/pprof/goroutine?debug=2 HTTP/1.0\r\n\r\n" >&3
+                    grep -q "^panic(" <&3
+                  ' 2>/dev/null; then
+                    echo "a kraftlet goroutine is stuck in a panic"
+                    exit 1
+                  fi
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 3
