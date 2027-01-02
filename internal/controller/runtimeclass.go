@@ -18,8 +18,8 @@ const (
 )
 
 // otherRuntimeClasses are the classes the platform offers that this provider
-// does not serve.
-var otherRuntimeClasses = []string{"general-purpose"}
+// does not serve. microvm names a container class served by kata-provider.
+var otherRuntimeClasses = []string{"general-purpose", "microvm"}
 
 // ServedRuntimeClass returns the runtime class this provider claims Instances
 // for. A deployment names the class so a cell can run a provider per class
