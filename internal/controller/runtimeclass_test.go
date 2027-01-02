@@ -19,7 +19,7 @@ import (
 func TestInstanceCacheSelector(t *testing.T) {
 	selector := InstanceCacheSelector(DefaultRuntimeClassName)
 
-	if want := "spec.runtime.class!=general-purpose"; selector.String() != want {
+	if want := "spec.runtime.class!=general-purpose,spec.runtime.class!=microvm"; selector.String() != want {
 		t.Errorf("selector = %q, want %q", selector.String(), want)
 	}
 	if selector.Empty() {
@@ -34,6 +34,7 @@ func TestInstanceCacheSelector(t *testing.T) {
 		{name: "unset class", class: "", want: true},
 		{name: "served class", class: "unikernel", want: true},
 		{name: "another provider's class", class: "general-purpose", want: false},
+		{name: "the class kata-provider serves under the reused name", class: "microvm", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := selector.Matches(fields.Set{computev1alpha.InstanceRuntimeClassField: tc.class})
